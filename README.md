@@ -141,7 +141,7 @@ personal/my-project: conversation plans-1a2b3c4d.md [<uuid>]: http (500)
 
 **What was saved is committed anyway**, as a partial snapshot (see "Git-versioned history").
 To look at the files before anything commits them, add `--no-commit`. A manual run without
-failures never commits, and neither does one with `--out`.
+failures never commits, and neither does one with `--out` or `--reconcile`.
 
 An item that failed keeps its previous local copy and is tried again on the next run, so one
 that fails permanently fails every nightly run until it succeeds or is gone from the web. A
@@ -180,7 +180,8 @@ Off by default. Two ways to enable it:
   for an account with any failure, even a single item, since the manifests it just wrote may
   not reflect the web. It also refuses to run if the manifest looks implausibly short (a sanity
   tripwire against sweeping on a partial/broken pull) — see `_reconcile_account` in
-  `backup.py`.
+  `backup.py`. A `--reconcile` run never commits, even if it fails, so you can inspect what
+  it deleted first. The next nightly run commits it.
 
   Inside each conversations dir, `attachments/` is likewise never removed wholesale. Within
   it, the sweep removes a `{conversation-uuid}/` dir whose conversation is absent from that
@@ -242,9 +243,11 @@ Unit files live in `systemd/` in this repo:
 ## Git-versioned history
 
 The backup directory (`$CLAUDE_BACKUP_DIR`, default `./claude-backup`) is its own git
-repository, nested inside this repo but ignored by it (`.gitignore` → `/backup/`).
+repository, nested inside this repo but ignored by it (`.gitignore` → `/claude-backup/`).
 `scripts/commit-backup.sh` does `git add -A` and commits, and initializes the repository on
-first run if it doesn't exist yet. What the history says about each night:
+first run if it doesn't exist yet. A blank `CLAUDE_BACKUP_DIR` counts as unset, and the script
+refuses to commit if the backup folder is this repo's own checkout. What the history says about
+each night:
 
 | Run | Commit |
 |---|---|
@@ -267,10 +270,10 @@ git -C "$CLAUDE_BACKUP_DIR" fsck                 # sanity-check the repository
 
 Set `CLAUDE_BACKUP_MIRROR` in `.env.backup` to a bare git repo on another disk (e.g. a USB
 HDD), and `scripts/commit-backup.sh` pushes every snapshot there after committing, partial
-ones included. When
-the disk isn't mounted the push is skipped with a log line, never an error, and the next
-run pushes everything it missed. The primary backup stays on the local disk, so the timer
-never depends on the drive being plugged in and there is only ever one history.
+ones included. When the disk isn't mounted the push is skipped with a log line, never an
+error, and the next run pushes everything it missed, even if that run failed and changed
+nothing. The primary backup stays on the local disk, so the timer never depends on the drive
+being plugged in and there is only ever one history.
 
 The script never creates the mirror (so an unmounted mountpoint can't silently turn into a
 "mirror" on the local disk); create it once:

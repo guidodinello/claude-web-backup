@@ -344,6 +344,18 @@ def test_a_retry_that_raises_reports_the_first_pass_too(back_up):
     client.conversations.pull_standalone.assert_not_called()
 
 
+def test_the_retry_pass_waits_for_the_network_like_the_first(back_up):
+    client = _mock_client(
+        _pulled(_project("A", error=BOOM)), DNSError("no such host"), _pulled(_project("A"))
+    )
+
+    report = back_up(client)
+
+    assert report.ok
+    assert client.projects.pull_all.call_count == 3
+    client.conversations.pull_standalone.assert_called_once()
+
+
 def test_the_retry_log_says_the_reason_and_never_the_message(back_up, caplog):
     secret = RequestException("https://claude.ai/marker")
     client = _mock_client(_pulled(_project("A", error=secret)), _pulled(_project("A")))

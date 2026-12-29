@@ -8,7 +8,8 @@
 #                                     or nothing at all if nothing changed on disk.
 #
 # Best-effort: any git failure is logged but never fails the caller, so the
-# service result reflects the backup itself, not the commit step.
+# service result reflects the backup itself, not the commit step. Only being told to do
+# something wrong fails: bad arguments, or a backup folder that is this repo's checkout.
 set -uo pipefail
 
 NOTE=""
@@ -20,7 +21,17 @@ if [ "$#" -gt 0 ]; then
     NOTE="$2"
 fi
 
-BACKUP_DIR="${CLAUDE_BACKUP_DIR:-./claude-backup}"
+# Blank counts as unset, like in backup.py.
+BACKUP_DIR="${CLAUDE_BACKUP_DIR:-}"
+[ -n "${BACKUP_DIR//[[:space:]]/}" ] || BACKUP_DIR="./claude-backup"
+
+# This repo is public, and `git add -A` here would commit private chats and unfinished edits
+# to it. -ef compares the folders themselves, so a symlink or a ".." doesn't get around it.
+if [ "$BACKUP_DIR" -ef "$(dirname "${BASH_SOURCE[0]}")/.." ]; then
+    echo "error: refusing to commit: the backup folder ($BACKUP_DIR) is the checkout of claude-web-backup; set CLAUDE_BACKUP_DIR to another folder" >&2
+    exit 1
+fi
+
 # Optional second copy: a bare git repo on another disk (e.g. a USB HDD). Pushed to
 # when present; skipped with a log line when the disk isn't mounted. Never created
 # here, so an unmounted mountpoint can't silently become a mirror on the local disk.
@@ -28,7 +39,6 @@ MIRROR="${CLAUDE_BACKUP_MIRROR:-}"
 
 no_snapshot() {
     echo "commit: the run failed and nothing changed on disk; no snapshot made"
-    exit 0
 }
 
 # Every step returns explicitly: without that, a failed `git add` would be followed by an
@@ -49,7 +59,11 @@ commit_backup() {
     fi
     git -C "$BACKUP_DIR" diff --cached --quiet
     case $? in
-        0) no_snapshot ;;
+        0)
+            no_snapshot
+            # The mirror may still miss an earlier snapshot, if there is any.
+            git -C "$BACKUP_DIR" rev-parse --quiet --verify HEAD >/dev/null || exit 0
+            ;;
         1) git -C "$BACKUP_DIR" commit -m "$message (partial: $NOTE)" ;;
         *) return 1 ;;
     esac
@@ -67,6 +81,7 @@ push_mirror() {
 
 if [ -n "$NOTE" ] && [ ! -d "$BACKUP_DIR" ]; then
     no_snapshot
+    exit 0
 fi
 if ! commit_backup; then
     echo "warning: failed to commit the backup snapshot (see output above); the files are on disk, uncommitted" >&2

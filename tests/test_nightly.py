@@ -16,7 +16,7 @@ from curl_cffi.requests.exceptions import DNSError, Timeout
 from claude_web_backup import backup
 
 from .fake_claude import DEAD_TOKEN, HTML_PAGE, PDF_BYTES, FakeClaude, image, status
-from .git_repo import SCRIPT, committed, git, subjects
+from .git_repo import SCRIPT, committed, fake_checkout, git, subjects
 
 SYSTEMD_UNIT = SCRIPT.parent.parent / "systemd" / "claude-backup.service"
 P = "p1"
@@ -250,9 +250,7 @@ def test_reconcile_after_a_good_night_leaves_project_files_alone(night, out):
     assert (out / "personal/project/files/index.md").exists()
 
 
-def test_a_sweep_that_cannot_delete_fails_the_night_and_is_still_committed(
-    night, out, notified, monkeypatch
-):
+def test_a_sweep_that_cannot_delete_fails_the_run(night, out, notified, monkeypatch):
     def refuse(*_args):
         raise PermissionError(13, "Permission denied")
 
@@ -260,8 +258,51 @@ def test_a_sweep_that_cannot_delete_fails_the_night_and_is_still_committed(
 
     assert night(prune=True, reconcile=True) == 1
 
-    _assert_history(out, _partial(1))
     assert "personal: reconcile failed" in notified[0]
+
+
+def test_a_failed_reconcile_run_leaves_its_deletions_to_be_inspected(
+    night, server, out, monkeypatch
+):
+    """One account is swept while another fails."""
+    night()
+    doc, _file = _orphans(out)
+    subprocess.run([str(SCRIPT)], check=True)
+    monkeypatch.setenv("CLAUDE_BACKUP_TOKEN_WORK", "synthetic-token-2")
+    pull_everything = backup.backup_account
+
+    def fail_work(account, *args, **kwargs):
+        if account.slug == "work":
+            return backup.BackupReport(failures=["work: boom"])
+        return pull_everything(account, *args, **kwargs)
+
+    monkeypatch.setattr(backup, "backup_account", fail_work)
+
+    assert night(prune=True, reconcile=True) == 1
+
+    assert not doc.exists()
+    _assert_history(out, GOOD, GOOD)
+    assert git(out, "status", "--porcelain") == " D personal/project/docs/orphan.md\n"
+
+
+@pytest.mark.parametrize("blank", ["", "  "])
+def test_a_blank_backup_folder_never_commits_the_checkout(
+    server, notified, tmp_path, monkeypatch, blank
+):
+    """The unit runs in the checkout of a public repo, and a blank path means "here"."""
+    checkout = tmp_path / "checkout"
+    monkeypatch.setattr(backup, "_COMMIT_SCRIPT", fake_checkout(checkout))
+    monkeypatch.setattr(backup.time, "sleep", lambda _seconds: None)
+    monkeypatch.setenv("CLAUDE_BACKUP_DIR", blank)
+    monkeypatch.setenv("CLAUDE_BACKUP_TOKEN_PERSONAL", "synthetic-token")
+    monkeypatch.chdir(checkout)
+    server.faults[f"/{CHAT}?"] = status(500)
+
+    assert backup.run_backup(commit=True) == 1
+
+    assert subjects(checkout) == ["source"]
+    assert not (checkout / "personal").exists()
+    _assert_history(checkout / "claude-backup", _partial(1))
 
 
 def test_a_failed_run_without_commit_leaves_the_files_uncommitted(server, out, notified):

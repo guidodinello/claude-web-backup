@@ -1,9 +1,23 @@
 """Reads what `scripts/commit-backup.sh` left in a real git repo."""
 
+import shutil
 import subprocess
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "commit-backup.sh"
+
+
+def fake_checkout(path: Path) -> Path:
+    """A throwaway clone-like folder of this repo, holding a copy of the script. Returns that
+    copy, so a test can point the backup at the checkout without risking the real one."""
+    script = path / "scripts" / SCRIPT.name
+    script.parent.mkdir(parents=True)
+    shutil.copy(SCRIPT, script)
+    git(path, "init", "--quiet")
+    git(path, "add", "-A")
+    git(path, "commit", "--quiet", "-m", "source")
+    (path / "unfinished.py").write_text("an edit nobody asked to commit")
+    return script
 
 
 def git(repo: Path, *args: str) -> str:

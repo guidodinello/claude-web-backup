@@ -4,7 +4,7 @@ Env-driven so it runs unattended (systemd timer, cron, etc.):
 
 - ``CLAUDE_BACKUP_TOKEN_<SLUG>`` — one per account to back up, e.g.
   ``CLAUDE_BACKUP_TOKEN_PERSONAL``, ``CLAUDE_BACKUP_TOKEN_WORK``.
-- ``CLAUDE_BACKUP_DIR`` — output root (default ``./claude-backup``).
+- ``CLAUDE_BACKUP_DIR`` — output root (default ``./claude-backup``, also if it's blank).
 - ``CLAUDE_BACKUP_PRUNE`` — set to a truthy value (``1``/``true``/``yes``/``on``) to enable
   pruning on every run, same effect as ``--prune``.
 
@@ -30,7 +30,7 @@ relies on may not reflect the web if the pull that wrote them was incomplete.
 
 What a failed run did save is still committed, by this module, with ``commit-backup.sh
 --partial``. A good run is committed by the systemd unit, whose ``ExecStartPost`` only runs
-after exit 0, so exactly one of the two commits.
+after exit 0, so the two never both commit.
 """
 
 import argparse
@@ -248,7 +248,7 @@ def _retry_failed_projects(
         ),
     )
     time.sleep(_PROJECT_RETRY_BACKOFF_SECONDS)
-    return client.projects.pull_all(out_dir, prune=prune)
+    return _retry_with_backoff(lambda: client.projects.pull_all(out_dir, prune=prune))
 
 
 def _project_folder(result: ProjectPullResult) -> str:
@@ -265,7 +265,11 @@ def _got_through(result: ProjectPullResult) -> bool:
 
 
 def _saved_in(result: ProjectPullResult, item: NotSaved) -> bool:
-    """True if `result` did save `item`, which an earlier pass could not."""
+    """True if `result` shows as saved, under the same name, an `item` an earlier pass couldn't.
+
+    An image or a converted project file is saved under another name than it fails with, so for
+    those this is False even if it was saved. That only leaves an extra failure in the list.
+    """
     match item.kind:
         case ItemKind.PROJECT:
             report = result.project
@@ -618,10 +622,11 @@ def run_backup(
 ) -> int:
     """Back up every configured account. Returns a process exit code.
 
-    With `commit`, a run that fails commits what it did save. A good run never commits here:
-    the systemd unit does it, after exit 0.
+    With `commit`, a run that fails commits what it did save, unless it's a `reconcile` one:
+    what that deletes is meant to be inspected first. A good run never commits here: the
+    systemd unit does it, after exit 0.
     """
-    out_dir = Path(out_dir or os.getenv("CLAUDE_BACKUP_DIR", _DEFAULT_OUT_DIR))
+    out_dir = Path(out_dir or _default_out_dir())
     accounts = load_accounts()
 
     if not accounts:
@@ -644,7 +649,7 @@ def run_backup(
     if failures:
         logger.error("Backup completed with %d failure(s):\n%s", len(failures), "\n".join(failures))
         _notify(_notification(failures))
-        if commit:
+        if commit and not reconcile:
             _commit_partial(out_dir, len(failures))
         return 1
 
@@ -660,6 +665,13 @@ def run_backup(
         else "",
     )
     return 0
+
+
+def _default_out_dir() -> str:
+    """$CLAUDE_BACKUP_DIR, unless it's blank: as a path that would be the working directory,
+    which for the systemd unit is the checkout of this (public) repo."""
+    configured = os.getenv("CLAUDE_BACKUP_DIR", "")
+    return configured if configured.strip() else _DEFAULT_OUT_DIR
 
 
 def _env_flag(name: str) -> bool:
@@ -690,7 +702,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "One-time sweep: delete anything on disk absent from the pull manifests. "
             "Requires a prior --prune (or plain) run to have written the manifests. "
-            "Implies --prune. Run once, inspect the git diff, then stop using it."
+            "Implies --prune. Run once, inspect the git diff, then stop using it. "
+            "Never commits, even if it fails, so there is a diff to inspect."
         ),
     )
     parser.add_argument(
@@ -698,7 +711,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Don't commit what was saved if the run fails, to inspect it first. A manual run "
-            "without failures never commits. Implied by --out."
+            "without failures never commits. Implied by --out and --reconcile."
         ),
     )
     return parser

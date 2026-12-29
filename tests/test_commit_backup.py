@@ -6,7 +6,7 @@ import subprocess
 
 import pytest
 
-from .git_repo import SCRIPT, committed, git, subjects
+from .git_repo import SCRIPT, committed, fake_checkout, git, subjects
 
 GOOD = r"backup \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d{4}"
 NOTE = "2 failure(s)"
@@ -141,9 +141,88 @@ def test_wrong_arguments_are_refused(backup, args):
     assert subjects(backup) == []
 
 
-def test_a_partial_snapshot_is_pushed_to_the_mirror(backup, tmp_path):
+@pytest.fixture
+def mirror(tmp_path):
     mirror = tmp_path / "mirror.git"
     subprocess.run(["git", "init", "--quiet", "--bare", str(mirror)], check=True)
+    return mirror
+
+
+def test_a_failed_run_without_changes_still_pushes_what_the_mirror_missed(backup, mirror):
+    _save(backup, "a.md")
+    _commit(backup)  # the disk wasn't mounted
+
+    done = _commit(backup, "--partial", NOTE, CLAUDE_BACKUP_MIRROR=str(mirror))
+
+    assert "no snapshot" in done.stdout
+    assert git(mirror, "log", "--format=%s", "refs/heads/main").splitlines() == subjects(backup)
+    assert len(subjects(backup)) == 1
+
+
+def test_a_failed_first_run_that_saved_nothing_has_nothing_to_push(backup, mirror):
+    backup.mkdir()
+
+    done = _commit(backup, "--partial", NOTE, CLAUDE_BACKUP_MIRROR=str(mirror))
+
+    assert done.returncode == 0
+    assert done.stderr == ""
+
+
+# ------------------------------------------------- never the checkout that holds the script
+
+MODES = [pytest.param((), id="good"), pytest.param(("--partial", NOTE), id="partial")]
+
+
+def _commit_from(checkout, script, *args: str, backup_dir: str) -> subprocess.CompletedProcess[str]:
+    """Like the unit: the working directory is the checkout."""
+    return subprocess.run(
+        [str(script), *args],
+        cwd=checkout,
+        env={**os.environ, "CLAUDE_BACKUP_DIR": backup_dir},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize("args", MODES)
+@pytest.mark.parametrize("where", [".", "absolute", "symlink", "scripts/.."])
+def test_the_checkout_itself_is_never_committed(tmp_path, args, where):
+    checkout = tmp_path / "checkout"
+    script = fake_checkout(checkout)
+    (tmp_path / "link").symlink_to(checkout)
+    backup_dir = {"absolute": str(checkout), "symlink": str(tmp_path / "link")}.get(where, where)
+
+    done = _commit_from(checkout, script, *args, backup_dir=backup_dir)
+
+    assert done.returncode == 1
+    assert "refusing" in done.stderr
+    assert subjects(checkout) == ["source"]
+    assert git(checkout, "status", "--porcelain") == "?? unfinished.py\n"  # not even staged
+
+
+@pytest.mark.parametrize("args", MODES)
+@pytest.mark.parametrize("blank", ["", "  ", "\t"])
+def test_a_blank_backup_folder_means_the_default_one(tmp_path, args, blank):
+    checkout = tmp_path / "checkout"
+    script = fake_checkout(checkout)
+    _save(checkout / "claude-backup", "a.md")
+
+    done = _commit_from(checkout, script, *args, backup_dir=blank)
+
+    assert done.returncode == 0
+    assert committed(checkout / "claude-backup") == {"a.md"}
+    assert subjects(checkout) == ["source"]
+
+
+def test_the_default_backup_folder_is_ignored_by_this_repo():
+    """It holds private chats, and this repo is public."""
+    ignored = git(SCRIPT.parent.parent, "check-ignore", "claude-backup/")
+
+    assert ignored == "claude-backup/\n"
+
+
+def test_a_partial_snapshot_is_pushed_to_the_mirror(backup, mirror):
     _save(backup, "a.md")
 
     _commit(backup, "--partial", NOTE, CLAUDE_BACKUP_MIRROR=str(mirror))
