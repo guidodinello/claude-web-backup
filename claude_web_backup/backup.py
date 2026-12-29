@@ -8,18 +8,29 @@ Env-driven so it runs unattended (systemd timer, cron, etc.):
 - ``CLAUDE_BACKUP_PRUNE`` — set to a truthy value (``1``/``true``/``yes``/``on``) to enable
   pruning on every run, same effect as ``--prune``.
 
-Layout written: ``{out}/{account_slug}/{project_slug}/{project.md,docs/,conversations/}``,
-plus ``{out}/{account_slug}/conversations/`` for standalone (non-project) chats, pulled
-account-wide across every chat-capable org via ``client.conversations.pull_standalone``,
-and ``{out}/{account_slug}/memory/{org_id}/...`` for Claude.ai's per-entry memory files
-(profile, topics, people, per-project entries), mirrored via ``client.memory.pull``.
+Layout written, under ``{out}/{account_slug}/``:
+
+- ``{project_slug}/{project.md,docs/,conversations/,files/}``, one per project
+  (``client.projects.pull_all``).
+- ``conversations/``: standalone (non-project) chats, pulled account-wide across every
+  chat-capable org (``client.conversations.pull_standalone``).
+- ``memory/{org_id}/...``: Claude.ai's per-entry memory files, such as profile, topics,
+  people and per-project entries (``client.memory.pull``).
+
 By default this mirrors ``pull_all``'s accumulate-only semantics — it overwrites but never
 deletes, so the backup only ever grows. Pass ``--prune``/``CLAUDE_BACKUP_PRUNE=1`` to also
 delete local files/directories removed on the web (claude-client does the deleting; see its
-manifest-based pruning). A failing account or project is logged and skipped rather than
-aborting the whole run, but any failure makes the process exit non-zero: a silent backup is
-worse than none — and it also disables ``--reconcile`` for that run, since the manifests
-pruning relies on may not reflect the web if the pull that wrote them was incomplete.
+manifest-based pruning).
+
+A failing account, project or single item is reported and skipped rather than aborting the
+whole run, but any failure makes the process exit non-zero: a silent backup is worse than
+none. Failures come from the client's ``not_saved`` lists, plus any error that stopped an
+account. A failure also disables ``--reconcile`` for that run, since the manifests the sweep
+relies on may not reflect the web if the pull that wrote them was incomplete.
+
+What a failed run did save is still committed, by this module, with ``commit-backup.sh
+--partial``. A good run is committed by the systemd unit, whose ``ExecStartPost`` only runs
+after exit 0, so exactly one of the two commits.
 """
 
 import argparse
@@ -33,7 +44,16 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
-from claude_client import AuthError, ClaudeClient, ProjectPullResult
+from claude_client import (
+    AccountPullResult,
+    AuthError,
+    ClaudeClient,
+    ItemKind,
+    NotSaved,
+    ProjectPullResult,
+    PullReport,
+    Unrendered,
+)
 from curl_cffi.requests.exceptions import RequestException
 from logger import get_logger, init_logging
 
@@ -53,6 +73,13 @@ _INITIAL_BACKOFF_SECONDS = 5.0
 # docs/conversations are skipped), but a project still failing after this deserves surfacing
 # in the failure report, not more silent retrying.
 _PROJECT_RETRY_BACKOFF_SECONDS = 10.0
+
+# Found from this file, not from the working directory: uv installs this project in editable
+# mode, so __file__ is inside the checkout that has the script.
+_COMMIT_SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "commit-backup.sh"
+# The notification is one argument of notify-send, and Linux limits how long that can be. The
+# log always has the full list.
+_MAX_NOTIFIED_FAILURES = 10
 
 # --reconcile sweep: names claude-client's own manifest sidecar plus the one file it writes
 # unconditionally (project.md is tracked in no manifest). Never touched by the sweep.
@@ -74,23 +101,20 @@ _MAX_PRUNE_FRACTION = 0.2
 # "memory" is reserved the same way, but the sweep never goes inside it: claude-client's
 # memory pull keeps one manifest per org dir, keyed by remote path, and does its own
 # pruning, so there's no orphan backlog for --reconcile to clean up there.
+_CONVERSATIONS_DIR = "conversations"
 _MEMORY_DIR = "memory"
-_RESERVED_ACCOUNT_DIRS = frozenset({"conversations", _MEMORY_DIR})
+_RESERVED_ACCOUNT_DIRS = frozenset({_CONVERSATIONS_DIR, _MEMORY_DIR})
 
 # claude-client saves conversation images under `conversations/attachments/<conv_uuid>/`,
 # recording each conversation's saved paths (relative to the conversations dir) in its
-# manifest entry's `attachments` field. A download that failed is reported as "failed" in
-# the pull results (standalone) and leaves the entry with an empty `updated_at` so the
-# next pull retries it (the only trace pull_all leaves for project conversations).
+# manifest entry's `attachments` field.
 _ATTACHMENTS_DIR = "attachments"
 _ATTACHMENTS_KEY = "attachments"
 
-# client.memory.pull statuses that mean a memory file wasn't backed up this run: "failed"
-# (the read errored; the previous local copy is kept and retried next run) and "rejected"
-# (an unsafe remote path claude-client refused to write).
-_MEMORY_FAILED_STATUSES = frozenset({"failed", "rejected"})
-_MEMORY_OK_STATUSES = frozenset({"created", "updated", "unchanged"})
-_FAILED_STATUS = "failed"
+# The pull statuses that mean the local file matches the web.
+_SAVED_STATUSES = frozenset({"created", "updated", "unchanged"})
+# How claude-client names a project's own file in its results.
+_PROJECT_FILE = "project.md"
 
 
 @dataclass
@@ -100,27 +124,64 @@ class Account:
 
 
 @dataclass
+class ProjectOutcome:
+    """One project after every pass: its last result, and what no pass could save."""
+
+    result: ProjectPullResult
+    not_saved: list[NotSaved]
+
+
+@dataclass
 class BackupReport:
+    """What happened to one account.
+
+    The client's own reports are stored as each call returns, so an error in a later call
+    doesn't hide what failed in an earlier one. `failures` is written from them at the end.
+    """
+
+    # One per pull_all call that returned: the first, and the retry if there was one.
+    project_passes: list[AccountPullResult] = field(default_factory=list)
+    standalone: PullReport = field(default_factory=PullReport)
+    memory: PullReport = field(default_factory=PullReport)
     backed_up: list[str] = field(default_factory=list)
+    # One line per item in a `not_saved` list, plus the error that stopped the account, if any.
     failures: list[str] = field(default_factory=list)
-    # Populated only by the --reconcile sweep, which is our own code. pull_all returns
-    # dict[str, bool] and reports nothing about what it deleted, so an SDK-side prune
-    # (--prune without --reconcile) is not observable here — see the module docstring
-    # and README for why we don't fabricate a count. The real record is the git commit.
-    pruned: list[str] = field(default_factory=list)
-    # Filled directly from pull_standalone()'s own return value — a real, complete
-    # per-conversation record (unlike pull_all's discarded per-project detail), since
-    # pull_standalone actually returns one: filename -> created/updated/unchanged/deleted,
-    # plus `attachments/...` keys for images (created/deleted, or "failed").
-    standalone: dict[str, str] = field(default_factory=dict)
-    # Filled from client.memory.pull()'s return value: "{org_id}{path}" -> created/updated/
-    # unchanged/deleted, or failed/rejected (see _MEMORY_FAILED_STATUSES).
-    memory: dict[str, str] = field(default_factory=dict)
+    # Orphans removed by the --reconcile sweep, which is our own code.
+    reconciled: list[str] = field(default_factory=list)
+
+    @property
+    def pruned(self) -> list[str]:
+        """Folders the client deleted because their project is gone from the web.
+
+        Only the pass that deletes one lists it, so every pass counts.
+        """
+        return list(dict.fromkeys(slug for p in self.project_passes for slug in p.deleted))
+
+    @property
+    def unrendered(self) -> list[Unrendered]:
+        """What is incomplete or out of place on disk though nothing failed.
+
+        A chat is only listed by the pass that rendered it, a project file by every pass.
+        """
+        found = [
+            *(item for pulled in self.project_passes for item in pulled.unrendered),
+            *self.standalone.unrendered,
+            *self.memory.unrendered,
+        ]
+        return list(dict.fromkeys(found))
 
     @property
     def standalone_conversations(self) -> int:
-        """Conversation files in `standalone`, excluding its `attachments/...` keys."""
-        return sum(1 for key in self.standalone if not key.startswith(f"{_ATTACHMENTS_DIR}/"))
+        """Conversations saved in `standalone`, excluding its `attachments/...` keys."""
+        return sum(
+            1
+            for key, status in self.standalone.items()
+            if status in _SAVED_STATUSES and not key.startswith(f"{_ATTACHMENTS_DIR}/")
+        )
+
+    @property
+    def memory_files(self) -> int:
+        return sum(1 for status in self.memory.values() if status in _SAVED_STATUSES)
 
     @property
     def ok(self) -> bool:
@@ -163,122 +224,155 @@ def _retry_with_backoff[T](fn: Callable[[], T]) -> T:
 
 
 def _retry_failed_projects(
-    client: ClaudeClient,
-    out_dir: Path,
-    *,
-    prune: bool,
-    results: dict[str, ProjectPullResult],
-) -> dict[str, ProjectPullResult]:
-    """Retry the account pull once for projects whose result carries an error.
+    client: ClaudeClient, out_dir: Path, first: AccountPullResult, *, prune: bool
+) -> AccountPullResult | None:
+    """Repeat the account pull once if a project failed. None if there was no need.
 
-    pull_all() surfaces each project's RequestException via ProjectPullResult.error (see
-    claude-client's own fix for this) instead of silently absorbing it, which is what makes
-    a targeted retry decision possible here at all. There's still no way to pull just the
-    failed subset, so this re-runs pull_all() in full — cheap for the already-succeeded
-    projects, since claude-client's incremental pull skips unchanged docs/conversations.
+    Only a project that isn't `ok` asks for it, not a single chat or doc in `not_saved`:
+    those are tried again by the next run. There's no way to pull just the failed subset, so
+    this re-runs pull_all() in full. That is cheap for the projects that were fine, since the
+    client's incremental pull skips unchanged docs and conversations.
     """
-    failed = {name: result for name, result in results.items() if not result}
+    failed = [result for result in first.projects if not result]
     if not failed:
-        return results
+        return None
 
     logger.warning(
         "%d project(s) failed, retrying the account pull once: %s",
         len(failed),
-        ", ".join(f"{name} ({result.error})" for name, result in failed.items()),
+        "; ".join(
+            f"{_project_folder(result)} ({item.reason})"
+            for result in failed
+            for item in result.not_saved
+            if item.kind is ItemKind.PROJECT
+        ),
     )
     time.sleep(_PROJECT_RETRY_BACKOFF_SECONDS)
-    retry_results = client.projects.pull_all(out_dir, prune=prune)
-    return {
-        **results,
-        **{name: retry_results[name] for name in failed if retry_results.get(name)},
-    }
+    return client.projects.pull_all(out_dir, prune=prune)
+
+
+def _project_folder(result: ProjectPullResult) -> str:
+    """The project's folder name: unlike its name, no two projects share it."""
+    return result.path.name if result.path else result.name
+
+
+def _got_through(result: ProjectPullResult) -> bool:
+    """True if the pull tried everything in the project. A failed project.md doesn't stop it."""
+    if result.ok:
+        return True
+    failed = result.project.not_saved
+    return bool(failed) and all(item.name == _PROJECT_FILE for item in failed)
+
+
+def _saved_in(result: ProjectPullResult, item: NotSaved) -> bool:
+    """True if `result` did save `item`, which an earlier pass could not."""
+    match item.kind:
+        case ItemKind.PROJECT:
+            report = result.project
+        case ItemKind.DOC:
+            report = result.docs
+        case ItemKind.FILE:
+            report = result.files
+        case _:
+            report = result.conversations
+    return report.get(item.name) in _SAVED_STATUSES
+
+
+def _merge_passes(passes: list[AccountPullResult]) -> list[ProjectOutcome]:
+    """One outcome per project, by uuid: two projects can share a name.
+
+    A later pass replaces an earlier one, also when a project was fine and then failed. If it
+    stopped halfway through a project, it says nothing of the items it didn't reach, so what
+    the earlier pass couldn't save is kept too, unless this one saved it.
+    """
+    merged: dict[str, ProjectOutcome] = {}
+    for pulled in passes:
+        for result in pulled.projects:
+            not_saved = result.not_saved
+            earlier = merged.get(result.uuid)
+            if earlier and not _got_through(result):
+                kept = [item for item in earlier.not_saved if not _saved_in(result, item)]
+                # The same item can fail for another reason each time: it's still one failure.
+                by_item = {(item.kind, item.id, item.name): item for item in [*kept, *not_saved]}
+                not_saved = list(by_item.values())
+            merged[result.uuid] = ProjectOutcome(result, not_saved)
+    return list(merged.values())
+
+
+def _pull_account(
+    client: ClaudeClient, out_dir: Path, report: BackupReport, *, prune: bool
+) -> None:
+    """Pull everything in the account, storing each result in `report` as soon as it's known."""
+    first = _retry_with_backoff(lambda: client.projects.pull_all(out_dir, prune=prune))
+    report.project_passes.append(first)
+    retried = _retry_failed_projects(client, out_dir, first, prune=prune)
+    if retried is not None:
+        report.project_passes.append(retried)
+    report.standalone = _retry_with_backoff(
+        lambda: client.conversations.pull_standalone(out_dir / _CONVERSATIONS_DIR, prune=prune)
+    )
+    report.memory = _retry_with_backoff(
+        lambda: client.memory.pull(out_dir / _MEMORY_DIR, prune=prune)
+    )
 
 
 def backup_account(account: Account, out_root: str | Path, *, prune: bool = False) -> BackupReport:
     """Back up every project, every standalone conversation and the memory files of this account.
 
-    All three calls share one try/except deliberately: a total failure in either (not a
-    per-project/per-conversation failure — those are already isolated inside the SDK —
-    but e.g. disk full) fails the whole account for this run rather than half-completing
-    it, matching the existing all-or-nothing granularity for a single account.
+    An item that fails is isolated by the client, which lists it in `not_saved`. An error it
+    raises instead (an expired token, a full disk, a failed listing) stops the account here:
+    the calls after it are skipped, and what the earlier ones reported is still in the report.
     """
     report = BackupReport()
-    out_dir = Path(out_root) / account.slug
 
     client = ClaudeClient(account.token)
     try:
-        results = _retry_with_backoff(lambda: client.projects.pull_all(out_dir, prune=prune))
-        results = _retry_failed_projects(client, out_dir, prune=prune, results=results)
-        report.standalone = _retry_with_backoff(
-            lambda: client.conversations.pull_standalone(out_dir / "conversations", prune=prune)
-        )
-        report.memory = _retry_with_backoff(
-            lambda: client.memory.pull(out_dir / _MEMORY_DIR, prune=prune)
-        )
+        _pull_account(client, Path(out_root) / account.slug, report, prune=prune)
     except AuthError as exc:
         logger.error("Account '%s': auth failed: %s", account.slug, exc)
         report.failures.append(f"{account.slug}: {exc}")
-        return report
     except Exception as exc:
         logger.exception("Account '%s': backup failed: %s", account.slug, exc)
         report.failures.append(f"{account.slug}: {exc}")
-        return report
 
-    if not results:
-        logger.warning("Account '%s': no projects found in any chat-capable org", account.slug)
-
-    for name, result in results.items():
-        label = f"{account.slug}/{name}"
-        if result:
-            report.backed_up.append(label)
-            logger.info("Backed up %s", label)
-        else:
-            logger.error("Failed to back up %s: %s", label, result.error)
-            report.failures.append(label)
-
-    report.failures += _failed_attachments(account.slug, out_dir, report.standalone)
-    report.failures += _failed_memory(account.slug, report.memory)
+    _add_outcomes(account.slug, report)
     return report
 
 
-def _failed_memory(account_slug: str, memory: dict[str, str]) -> list[str]:
-    """One failure label per memory file that failed to read or was rejected this run."""
-    failures = [
-        f"{account_slug}/{_MEMORY_DIR}/{key}: {status}"
-        for key, status in sorted(memory.items())
-        if status in _MEMORY_FAILED_STATUSES
-    ]
-    for failure in failures:
-        logger.error("Failed to back up %s", failure)
-    return failures
+def _add_outcomes(account_slug: str, report: BackupReport) -> None:
+    """Fill `backed_up` and `failures` from the client's reports, and log what they say."""
+    outcomes = _merge_passes(report.project_passes)
+    if not outcomes and report.ok:
+        logger.warning("Account '%s': no projects found in any chat-capable org", account_slug)
 
+    for outcome in outcomes:
+        label = f"{account_slug}/{_project_folder(outcome.result)}"
+        report.failures += [f"{label}: {item}" for item in outcome.not_saved]
+        if outcome.result:
+            report.backed_up.append(label)
+            missing = len(outcome.not_saved)
+            logger.info("Backed up %s%s", label, f", except {missing} item(s)" if missing else "")
 
-def _failed_attachments(account_slug: str, out_dir: Path, standalone: dict[str, str]) -> list[str]:
-    """One failure label per image download that failed this run, for the whole account.
+    for folder, pulled in (
+        (_CONVERSATIONS_DIR, report.standalone),
+        (_MEMORY_DIR, report.memory),
+    ):
+        report.failures += [f"{account_slug}/{folder}: {item}" for item in pulled.not_saved]
 
-    Standalone conversations report it directly ("failed" under the image's path stem).
-    pull_all discards per-project file results (ProjectPullResult carries only ok/error),
-    so for project conversations the only trace is claude-client's retry marker in the
-    conversations manifest: an entry scanned for attachments whose `updated_at` was blanked.
-    One label per such conversation, since the stems themselves aren't recorded there.
-    Never raises on a missing/odd manifest — a failed image must not abort anything else.
-    """
-    failures = [
-        f"{account_slug}/conversations/{key}: image download failed"
-        for key, status in standalone.items()
-        if status == _FAILED_STATUS
-    ]
-    for slug in sorted(_manifest_filenames(out_dir) or ()):
-        conversations_dir = out_dir / slug / "conversations"
-        entries = _load_manifest(conversations_dir) or {}
-        failures += [
-            f"{account_slug}/{slug}/conversations/{entry['filename']}: image download failed"
-            for uuid, entry in sorted(entries.items())
-            if _ATTACHMENTS_KEY in entry and entry.get("updated_at") == ""
-        ]
-    for failure in failures:
-        logger.error("Failed to back up %s", failure)
-    return failures
+    if report.pruned:
+        logger.info(
+            "Account '%s': pruned %d project folder(s) gone from the web: %s",
+            account_slug,
+            len(report.pruned),
+            ", ".join(report.pruned),
+        )
+    if report.unrendered:
+        # Not a failure. The client has already logged each one.
+        logger.info(
+            "Account '%s': %d item(s) incomplete or out of place on disk, listed above",
+            account_slug,
+            len(report.unrendered),
+        )
 
 
 def _load_manifest(directory: Path) -> dict[str, dict] | None:
@@ -398,7 +492,8 @@ def _reconcile_account(account_dir: Path, backup_root: Path) -> list[str]:
     it wrote reflect the web as of now — callers must gate on that (see run_backup).
     Never touches `.git`, `project.md`, or manifest sidecars; skips (never deletes) any
     subtree with no manifest, since a missing manifest means the sweep has no reliable
-    knowledge of what belongs there.
+    knowledge of what belongs there. Never looks inside a project's `files/`: the client
+    prunes that folder itself, and may keep an old copy there on purpose.
     """
     account_dir = account_dir.resolve()
     backup_root = backup_root.resolve()
@@ -448,13 +543,13 @@ def _reconcile_account(account_dir: Path, backup_root: Path) -> list[str]:
                 logger.warning("Reconcile: no manifest in %s — skipping", docs_dir)
             else:
                 removed += _sweep(docs_dir, names)
-        if (project_dir / "conversations").is_dir():
-            removed += _reconcile_conversations_dir(project_dir / "conversations")
+        if (project_dir / _CONVERSATIONS_DIR).is_dir():
+            removed += _reconcile_conversations_dir(project_dir / _CONVERSATIONS_DIR)
 
     # Account-level standalone conversations: reserved from wholesale removal above, but
     # still swept internally against its own manifest — same treatment as a project's
     # conversations subdir, just one level up.
-    standalone_dir = account_dir / "conversations"
+    standalone_dir = account_dir / _CONVERSATIONS_DIR
     if standalone_dir.is_dir():
         removed += _reconcile_conversations_dir(standalone_dir)
 
@@ -465,15 +560,67 @@ def _reconcile_account(account_dir: Path, backup_root: Path) -> list[str]:
 def _notify(message: str) -> None:
     """Best-effort desktop notification. No-op if notify-send is unavailable (e.g. headless)."""
     # SubprocessError covers TimeoutExpired: a hung notify-send (e.g. right after resume,
-    # before the desktop session is responsive) must not crash the run.
-    with contextlib.suppress(OSError, subprocess.SubprocessError):
+    # before the desktop session is responsive) must not crash the run. ValueError is a
+    # message that can't be an argument (a null byte, half an emoji).
+    with contextlib.suppress(OSError, subprocess.SubprocessError, ValueError):
         subprocess.run(["notify-send", "Claude backup failed", message], check=False, timeout=5)
 
 
+def _notification(failures: list[str]) -> str:
+    """The failures, one per line, cut to what fits in a notification."""
+    lines = [f"{len(failures)} failure(s):", *failures[:_MAX_NOTIFIED_FAILURES]]
+    if len(failures) > _MAX_NOTIFIED_FAILURES:
+        lines.append(f"and {len(failures) - _MAX_NOTIFIED_FAILURES} more, see the log")
+    return "\n".join(lines)
+
+
+def _commit_partial(out_dir: Path, failure_count: int) -> None:
+    """Commit what a failed run saved, saying it's partial. Best-effort, like the script.
+
+    Whether anything was saved is read from git by the script, not from the reports: a token
+    that dies midway leaves files on disk and no report.
+    """
+    env = {**os.environ, "CLAUDE_BACKUP_DIR": str(out_dir.resolve())}
+    command = [str(_COMMIT_SCRIPT), "--partial", f"{failure_count} failure(s)"]
+    logger.info("Committing what was saved as a partial snapshot, if anything changed.")
+    # No timeout: a first commit is large, and the script may also push it to the mirror.
+    try:
+        done = subprocess.run(command, env=env, check=False)
+    except OSError as exc:
+        logger.error("Could not run %s: %s", _COMMIT_SCRIPT, exc)
+        return
+    if done.returncode:
+        logger.error("%s exited with %d", _COMMIT_SCRIPT, done.returncode)
+
+
+def _reconcile_after(report: BackupReport, account: Account, out_dir: Path) -> None:
+    """Run the --reconcile sweep for an account, unless something in it was not saved."""
+    if not report.ok:
+        logger.error(
+            "Reconcile: skipping account '%s' — it had failures this run, so its "
+            "manifests may not reflect the web.",
+            account.slug,
+        )
+        return
+    try:
+        report.reconciled = _reconcile_account(out_dir / account.slug, out_dir)
+    except OSError as exc:
+        logger.exception("Reconcile: account '%s' failed: %s", account.slug, exc)
+        report.failures.append(f"{account.slug}: reconcile failed: {exc}")
+
+
 def run_backup(
-    out_dir: str | Path | None = None, *, prune: bool = False, reconcile: bool = False
+    out_dir: str | Path | None = None,
+    *,
+    prune: bool = False,
+    reconcile: bool = False,
+    commit: bool = False,
 ) -> int:
-    """Back up every configured account. Returns a process exit code."""
+    """Back up every configured account. Returns a process exit code.
+
+    With `commit`, a run that fails commits what it did save. A good run never commits here:
+    the systemd unit does it, after exit 0.
+    """
     out_dir = Path(out_dir or os.getenv("CLAUDE_BACKUP_DIR", _DEFAULT_OUT_DIR))
     accounts = load_accounts()
 
@@ -486,43 +633,31 @@ def run_backup(
     if prune:
         logger.info("Prune enabled: items removed on the web will be deleted locally.")
 
-    all_failures: list[str] = []
-    total_backed_up = 0
-    total_standalone = 0
-    total_memory = 0
-    total_pruned = 0
+    reports: list[BackupReport] = []
     for account in accounts:
         report = backup_account(account, out_dir, prune=prune)
-        total_backed_up += len(report.backed_up)
-        total_standalone += report.standalone_conversations
-        total_memory += sum(1 for status in report.memory.values() if status in _MEMORY_OK_STATUSES)
-        all_failures.extend(report.failures)
-
         if reconcile:
-            if report.ok:
-                report.pruned = _reconcile_account(out_dir / account.slug, out_dir)
-                total_pruned += len(report.pruned)
-            else:
-                logger.error(
-                    "Reconcile: skipping account '%s' — it had failures this run, so its "
-                    "manifests may not reflect the web.",
-                    account.slug,
-                )
+            _reconcile_after(report, account, out_dir)
+        reports.append(report)
 
-    if all_failures:
-        message = f"{len(all_failures)} failure(s):\n" + "\n".join(all_failures)
-        logger.error("Backup completed with failures. %s", message)
-        _notify(message)
+    failures = [failure for report in reports for failure in report.failures]
+    if failures:
+        logger.error("Backup completed with %d failure(s):\n%s", len(failures), "\n".join(failures))
+        _notify(_notification(failures))
+        if commit:
+            _commit_partial(out_dir, len(failures))
         return 1
 
     logger.info(
         "Backup complete: %d project(s), %d standalone conversation(s), %d memory file(s) "
         "across %d account(s)%s.",
-        total_backed_up,
-        total_standalone,
-        total_memory,
+        sum(len(report.backed_up) for report in reports),
+        sum(report.standalone_conversations for report in reports),
+        sum(report.memory_files for report in reports),
         len(accounts),
-        f", {total_pruned} orphan(s) reconciled" if reconcile else "",
+        f", {sum(len(report.reconciled) for report in reports)} orphan(s) reconciled"
+        if reconcile
+        else "",
     )
     return 0
 
@@ -558,6 +693,14 @@ def _build_parser() -> argparse.ArgumentParser:
             "Implies --prune. Run once, inspect the git diff, then stop using it."
         ),
     )
+    parser.add_argument(
+        "--no-commit",
+        action="store_true",
+        help=(
+            "Don't commit what was saved if the run fails, to inspect it first. A manual run "
+            "without failures never commits. Implied by --out."
+        ),
+    )
     return parser
 
 
@@ -565,7 +708,9 @@ def main() -> None:
     init_logging()
     args = _build_parser().parse_args()
     prune = args.prune or args.reconcile or _env_flag(_PRUNE_ENV)
-    raise SystemExit(run_backup(args.out, prune=prune, reconcile=args.reconcile))
+    # --out is a one-off copy: it must not become a git repo, or be pushed to the mirror.
+    commit = not args.no_commit and args.out is None
+    raise SystemExit(run_backup(args.out, prune=prune, reconcile=args.reconcile, commit=commit))
 
 
 if __name__ == "__main__":

@@ -1,9 +1,24 @@
 #!/usr/bin/env bash
 # Commit the latest backup snapshot to the backup's own git repo.
-# Runs after each successful backup run via systemd ExecStartPost.
-# Best-effort: any git failure is logged but never fails the unit, so the
+#
+#   commit-backup.sh                  After a good run (systemd ExecStartPost, which only
+#                                     runs after exit 0). Commits even if nothing changed.
+#   commit-backup.sh --partial NOTE   After a run with failures (claude-backup itself calls
+#                                     it). Commits what was saved, with NOTE in the message,
+#                                     or nothing at all if nothing changed on disk.
+#
+# Best-effort: any git failure is logged but never fails the caller, so the
 # service result reflects the backup itself, not the commit step.
 set -uo pipefail
+
+NOTE=""
+if [ "$#" -gt 0 ]; then
+    if [ "$#" -ne 2 ] || [ "$1" != "--partial" ] || [ -z "$2" ]; then
+        echo "usage: $0 [--partial NOTE]" >&2
+        exit 2
+    fi
+    NOTE="$2"
+fi
 
 BACKUP_DIR="${CLAUDE_BACKUP_DIR:-./claude-backup}"
 # Optional second copy: a bare git repo on another disk (e.g. a USB HDD). Pushed to
@@ -11,13 +26,33 @@ BACKUP_DIR="${CLAUDE_BACKUP_DIR:-./claude-backup}"
 # here, so an unmounted mountpoint can't silently become a mirror on the local disk.
 MIRROR="${CLAUDE_BACKUP_MIRROR:-}"
 
+no_snapshot() {
+    echo "commit: the run failed and nothing changed on disk; no snapshot made"
+    exit 0
+}
+
+# Every step returns explicitly: without that, a failed `git add` would be followed by an
+# empty commit that looks like a good snapshot, and a failed `git init` would leave git
+# working on whatever repo the backup folder is inside of.
 commit_backup() {
+    local message
+    message="backup $(date +%Y-%m-%dT%H:%M:%S%z)"
     if [ ! -d "$BACKUP_DIR/.git" ]; then
-        mkdir -p "$BACKUP_DIR"
-        git -C "$BACKUP_DIR" init -q
+        mkdir -p "$BACKUP_DIR" || return 1
+        git -C "$BACKUP_DIR" init -q || return 1
     fi
-    git -C "$BACKUP_DIR" add -A
-    git -C "$BACKUP_DIR" commit --allow-empty -m "backup $(date +%Y-%m-%dT%H:%M:%S%z)"
+    git -C "$BACKUP_DIR" add -A || return 1
+
+    if [ -z "$NOTE" ]; then
+        git -C "$BACKUP_DIR" commit --allow-empty -m "$message"
+        return
+    fi
+    git -C "$BACKUP_DIR" diff --cached --quiet
+    case $? in
+        0) no_snapshot ;;
+        1) git -C "$BACKUP_DIR" commit -m "$message (partial: $NOTE)" ;;
+        *) return 1 ;;
+    esac
 }
 
 push_mirror() {
@@ -30,8 +65,11 @@ push_mirror() {
         echo "mirror: pushed to $MIRROR"
 }
 
+if [ -n "$NOTE" ] && [ ! -d "$BACKUP_DIR" ]; then
+    no_snapshot
+fi
 if ! commit_backup; then
-    echo "warning: failed to commit backup snapshot (see output above); backup itself succeeded" >&2
+    echo "warning: failed to commit the backup snapshot (see output above); the files are on disk, uncommitted" >&2
 fi
 if ! push_mirror; then
     echo "warning: failed to push backup to mirror $MIRROR; local backup is fine" >&2

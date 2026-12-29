@@ -54,9 +54,9 @@
   the semantic change is real — "web is source of truth" becomes "web is source of truth
   *when it changed*" (a local edit now survives unless `force=True`; `--force` isn't wired
   up in this repo yet, since nothing here needed it). The progress-bar consolidation is
-  fixed upstream — see `claude-client/docs/bugs/pull-progress-bars-accumulate.md`. A richer
-  per-account report (e.g. what was pruned) remains an upstream ask, not something worth
-  hacking around downstream — see `BackupReport.pruned`'s docstring in `backup.py` for why.
+  fixed upstream — see `claude-client/docs/bugs/pull-progress-bars-accumulate.md`. The richer
+  per-account report (e.g. what was pruned), an upstream ask back then, arrived with the
+  reports entry below.
 - [x] **Surface and retry per-project pull failures** — done 2026-09-20, upstream +
   downstream: a real production failure (30s HTTP timeouts on 3 projects in one nightly
   run) turned out to be undiagnosable because `pull_all` swallowed the `RequestException`
@@ -69,3 +69,10 @@
   incremental pull — already-succeeded projects are a no-op on the retry), and fixed its
   own analogous silent-swallow in `_manifest_filenames` (fed `--reconcile`'s deletion-safety
   sweep with zero trail on a corrupt manifest).
+- [x] **Read the client's reports, and commit partial runs** — done 2026-12-29, with the lock
+  at `claude-client` `be702f7`. Every pull now lists what it could not save in `not_saved`,
+  which replaced this repo's two workarounds (looking for failed images in the manifests, and
+  memory statuses). One bad image now fails a run, and `ExecStartPost` only runs after exit 0,
+  so `claude-backup` commits a failed run itself with `commit-backup.sh --partial`. Chosen over
+  `ExecStopPost` and a wrapper script because the installed unit doesn't change: there's no
+  `daemon-reload` to forget. Known limit: a killed process commits nothing until the next run.
