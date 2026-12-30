@@ -10,8 +10,8 @@ WorkingDirectory=/home/guido/projects/claude-web-backup
 EnvironmentFile=-/home/guido/projects/claude-web-backup/.env.backup
 # --commit makes the snapshot part of the run, so if it fails the run does too.
 ExecStart=/home/guido/.local/bin/uv run claude-backup --commit
-# Runs however that ended, to notify what claude-backup couldn't: that it never started, or
-# that it was killed.
+# Runs however that ended, to notify what claude-backup couldn't: that it never started, that
+# it was cut short, or that it failed and its own notification didn't work.
 ExecStopPost=/home/guido/projects/claude-web-backup/scripts/notify-unreported.sh
 # A oneshot has no limit by default, and a run that never ends blocks every later night.
 TimeoutStartSec=6h

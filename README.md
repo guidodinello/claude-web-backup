@@ -27,8 +27,8 @@ orchestration, config, and scheduling on top of it.
 - `ClaudeClient.memory.pull(out_dir, prune=...)` — mirrors the per-entry memory files.
 
 All three return what they could not save in `not_saved`, one entry per item with its kind,
-id and reason. That is the only source of this backup's failures, besides an error that stops
-a whole account.
+id and reason. The backup's other failures are an error that stops a whole account, or the run
+before it starts, and a snapshot that couldn't be made.
 
 ## Target layout
 
@@ -251,10 +251,13 @@ Unit files live in `systemd/` in this repo:
 - `claude-backup.service` — oneshot, loads `.env.backup` and runs `uv run claude-backup
   --commit`. It's stopped after 6 hours, because a run that never ends would block every later
   night. However it ends, `scripts/notify-unreported.sh` runs last (`ExecStopPost`) and notifies
-  what `claude-backup` couldn't: that it never started, or that it was killed. Three
-  things can't notify: a run while nobody is logged in to the desktop (the log and the failed
-  service still show it), a power cut (the next run commits what it left on disk), and a
-  checkout folder that is gone.
+  what `claude-backup` couldn't: that it never started, that it was cut short, or that it failed
+  and its own notification didn't work. That text is the same for all three and only points to
+  the log. So if a night is killed after some items failed, for example during the push, you still
+  get one notification, but the list of what failed is only in the log. Three things can't notify
+  at all: a run while nobody is logged in to the desktop (the log and the failed service still
+  show it), a power cut (the next run commits what it left on disk), and a checkout folder that
+  is gone.
 - `claude-backup.timer` — fires daily at 23:30, `Persistent=true`.
 
 ## Git-versioned history
@@ -269,6 +272,7 @@ repo's own checkout. What the history says about each night:
 | Run | Commit |
 |---|---|
 | Good | `backup <date>`, also if nothing changed, so the history shows that it ran |
+| Everything was pulled, but the mirror push failed | `backup <date>`: this history is complete, only the second copy isn't |
 | Failed, but something changed on disk | `backup <date> (partial: N failure(s))` |
 | Failed, and nothing changed (expired token, no network) | None: the log says no snapshot was made |
 

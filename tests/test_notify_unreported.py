@@ -50,6 +50,7 @@ def test_it_notifies_what_nobody_else_could(notified, result, status):
     assert _stop_post(SERVICE_RESULT=result, EXIT_STATUS=status).returncode == 0
 
     [message] = notified()
+    assert "failed, did not start or was cut short" in message  # it can't know which
     assert result in message
     assert "journalctl --user -u claude-backup.service" in message
 

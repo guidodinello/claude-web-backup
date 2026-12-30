@@ -222,9 +222,11 @@ def test_a_night_that_saved_nothing_leaves_no_snapshot(night, server, out, notif
 
     assert night() == FAILED_AND_NOTIFIED
     assert subjects(out) == []
+    assert [path.name for path in out.iterdir()] == [".git"]  # a repo without commits
 
     server.faults.clear()
-    night()
+    assert night() == 0  # and that doesn't bother the next night
+    _assert_history(out, GOOD)
     server.faults["/api/"] = fault
 
     assert night() == FAILED_AND_NOTIFIED
@@ -493,6 +495,24 @@ def test_a_commit_script_that_cannot_run_fails_the_night(
     assert _claude_backup(monkeypatch, "--commit") == FAILED_AND_NOTIFIED
 
     assert notified()[0].startswith("1 failure(s):\nsnapshot: ")
+
+
+def test_a_commit_script_that_is_killed_does_not_say_what_it_cannot_know(
+    server, out, notified, monkeypatch, tmp_path
+):
+    """It may have been killed after the commit, while it pushed."""
+    script = tmp_path / "commit-backup.sh"
+    script.write_text(f'#!/bin/sh\n"{SCRIPT}"\nkill -9 $$\n')
+    script.chmod(0o755)
+    monkeypatch.setattr(backup, "_COMMIT_SCRIPT", script)
+
+    assert _claude_backup(monkeypatch, "--commit") == FAILED_AND_NOTIFIED
+
+    _assert_history(out, GOOD)
+    [message] = notified()
+    assert message.startswith("1 failure(s):\nsnapshot: ")
+    assert "was killed" in message
+    assert "nothing was committed" not in message
 
 
 # ------------------------------------------------------------- nothing could even start

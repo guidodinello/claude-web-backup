@@ -25,8 +25,8 @@ manifest-based pruning).
 A failing account, project or single item is reported and skipped rather than aborting the
 whole run, but any failure makes the process exit non-zero: a silent backup is worse than
 none. Failures come from the client's ``not_saved`` lists, plus any error that stopped an
-account. A failure also disables ``--reconcile`` for that run, since the manifests the sweep
-relies on may not reflect the web if the pull that wrote them was incomplete.
+account, or the whole run, or its snapshot. A failed pull also disables ``--reconcile`` for
+that run, since the manifests the sweep relies on may not reflect the web.
 
 The snapshot (``scripts/commit-backup.sh``: a commit, and a push to the mirror if there is one)
 is part of the run: if it can't be made, the run failed. With pruning on, the git history is
@@ -34,8 +34,8 @@ what makes a deletion recoverable. A failed run still commits what it did save, 
 good one commits with ``--commit``, which the systemd unit passes.
 
 Every failed run ends in one desktop notification. If this module showed it, the exit code is
-``80``, so the unit's ``ExecStopPost`` (``scripts/notify-unreported.sh``) knows it only has to
-speak for the runs that never got that far.
+``80``. The unit's ``ExecStopPost`` (``scripts/notify-unreported.sh``) speaks for every other
+failed run: it never started, it was cut short, or its own notification didn't work.
 """
 
 import argparse
@@ -88,7 +88,8 @@ _COMMIT_SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "commit-ba
 _MAX_NOTIFIED_FAILURES = 10
 
 # What commit-backup.sh's exit codes mean, in our own words: git's can hold a file name, which
-# is a chat's title, so they stay in the log. Any other code is _SNAPSHOT_NOT_RUN.
+# is a chat's title, so they stay in the log. Any other code is _SNAPSHOT_NOT_RUN, or
+# _SNAPSHOT_KILLED if it's a signal.
 _COMMIT_FAILED = "snapshot: the commit failed, so tonight's changes are not in the history"
 _PUSH_FAILED = "mirror: the push failed or took too long, so the second copy is out of date"
 _SNAPSHOT_FAILURES = {
@@ -98,6 +99,8 @@ _SNAPSHOT_FAILURES = {
     5: [_COMMIT_FAILED, _PUSH_FAILED],
 }
 _SNAPSHOT_NOT_RUN = "snapshot: commit-backup.sh could not run, so nothing was committed"
+# It may have been killed before the commit, or after it, during the push.
+_SNAPSHOT_KILLED = "snapshot: commit-backup.sh was killed, so it may not be complete; see the log"
 
 _EXIT_FAILED = 1
 # Failed, and the user has seen why. notify-unreported.sh has the same number. Not 1 or 2: uv,
@@ -633,6 +636,8 @@ def _snapshot(out_dir: Path, failure_count: int) -> list[str]:
         return [_SNAPSHOT_NOT_RUN]
     if code:
         logger.error("%s exited with %d", _COMMIT_SCRIPT, code)
+    if code < 0:  # subprocess's way to say that a signal ended it
+        return [_SNAPSHOT_KILLED]
     return _SNAPSHOT_FAILURES.get(code, [_SNAPSHOT_NOT_RUN])
 
 
