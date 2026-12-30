@@ -251,8 +251,10 @@ Unit files live in `systemd/` in this repo:
 - `claude-backup.service` — oneshot, loads `.env.backup` and runs `uv run claude-backup
   --commit`. It's stopped after 6 hours, because a run that never ends would block every later
   night. However it ends, `scripts/notify-unreported.sh` runs last (`ExecStopPost`) and notifies
-  what `claude-backup` couldn't: that it never started, or that it was killed. A power cut is
-  the one thing that can't notify; the next run commits what it left on disk.
+  what `claude-backup` couldn't: that it never started, or that it was killed. Three
+  things can't notify: a run while nobody is logged in to the desktop (the log and the failed
+  service still show it), a power cut (the next run commits what it left on disk), and a
+  checkout folder that is gone.
 - `claude-backup.timer` — fires daily at 23:30, `Persistent=true`.
 
 ## Git-versioned history
