@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 
@@ -32,8 +33,8 @@ def _commit(backup, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
 
 
 def _save(backup, name: str, text: str = "text") -> None:
-    backup.mkdir(exist_ok=True)
-    (backup / name).write_text(text)
+    (backup / name).parent.mkdir(parents=True, exist_ok=True)
+    (backup / name).write_bytes(text.encode())
 
 
 def _assert_subjects(backup, *patterns: str) -> None:
@@ -324,3 +325,123 @@ def test_a_partial_snapshot_is_pushed_to_the_mirror(backup, mirror):
     pushed = git(mirror, "log", "--format=%s", "refs/heads/main").splitlines()
     assert pushed == subjects(backup)
     assert len(pushed) == 1
+
+
+# ------------------------------------------------------------ the machine's own git settings
+
+
+def _script(path: Path, body: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"#!/bin/sh\n{body}\n")
+    path.chmod(0o755)
+    return path
+
+
+def _stored(repo: Path, name: str) -> bytes:
+    """A file of the last snapshot, byte for byte."""
+    command = ["git", "-C", str(repo), "cat-file", "blob", f"HEAD:{name}"]
+    return subprocess.run(command, check=True, capture_output=True).stdout
+
+
+@pytest.mark.parametrize("args", MODES)
+@pytest.mark.parametrize("where", ["core.excludesFile", "the default one"])
+def test_the_machines_ignore_file_hides_nothing_from_the_history(backup, machine, where, args):
+    home = machine()
+    ignore = home / ".config" / "git" / "ignore"
+    if where == "core.excludesFile":
+        ignore = home / "ignore"
+        machine(f"[core]\n\texcludesFile = {ignore}\n")
+    ignore.parent.mkdir(parents=True, exist_ok=True)
+    ignore.write_text("build/\n*.log\n")
+    _save(backup, "account/build/project.md")  # a project called "Build"
+    _save(backup, "account/notes/docs/server.log")
+
+    assert _commit(backup, *args).returncode == 0
+
+    assert committed(backup) == {"account/build/project.md", "account/notes/docs/server.log"}
+
+
+@pytest.mark.parametrize("setting", ["autocrlf", "attributes"])
+def test_files_are_stored_as_they_are_on_disk(backup, machine, setting):
+    home = machine("[core]\n\tautocrlf = input\n" if setting == "autocrlf" else "")
+    if setting == "attributes":
+        (home / ".config" / "git").mkdir(parents=True)
+        (home / ".config" / "git" / "attributes").write_text("* text=auto\n")
+    _save(backup, "a.md", "one\r\ntwo\r\n")
+
+    assert _commit(backup).returncode == 0
+
+    assert _stored(backup, "a.md") == b"one\r\ntwo\r\n"
+
+
+@pytest.mark.parametrize("args", MODES)
+def test_the_machines_signing_and_hooks_do_not_stop_a_snapshot(backup, machine, tmp_path, args):
+    _script(tmp_path / "hooks" / "pre-commit", "exit 1")
+    machine(
+        f"[core]\n\thooksPath = {tmp_path / 'hooks'}\n"
+        "[commit]\n\tgpgSign = true\n[gpg]\n\tprogram = /usr/bin/false\n"
+    )
+    _save(backup, "a.md")
+
+    done = _commit(backup, *args)
+
+    assert done.returncode == 0, done.stderr
+    assert committed(backup) == {"a.md"}
+
+
+def test_a_new_backup_repo_does_not_take_the_machines_template_or_branch(backup, machine, tmp_path):
+    _script(tmp_path / "template" / "hooks" / "pre-commit", "exit 1")
+    machine(f"[init]\n\tdefaultBranch = trunk\n\ttemplateDir = {tmp_path / 'template'}\n")
+    _save(backup, "a.md")
+
+    done = _commit(backup)
+
+    assert done.returncode == 0, done.stderr
+    assert git(backup, "symbolic-ref", "--short", "HEAD") == "main\n"
+
+
+@pytest.mark.parametrize("through", ["global", "includeIf", "the backup's own config"])
+def test_the_commit_is_still_by_the_machines_author(backup, machine, tmp_path, through):
+    home = machine("[committer]\n\tname = Committer\n")
+    _save(backup, "a.md")
+    name = "Machine"
+    if through == "includeIf":
+        name = "Included"
+        (home / "backup.gitconfig").write_text("[user]\n\tname = Included\n")
+        machine(
+            "[committer]\n\tname = Committer\n"
+            f'[includeIf "gitdir:{backup.resolve()}/"]\n\tpath = {home / "backup.gitconfig"}\n'
+        )
+    elif through == "the backup's own config":
+        name = "Own"
+        git(backup, "init", "--quiet")
+        git(backup, "config", "user.name", "Own")
+
+    assert _commit(backup).returncode == 0
+
+    assert git(backup, "log", "--format=%an <%ae>, %cn").strip() == (
+        f"{name} <machine@example.invalid>, Committer"
+    )
+
+
+@pytest.mark.parametrize("args", MODES)
+def test_a_machine_without_an_author_still_fails_the_commit(backup, machine, args):
+    machine("[user]\n\tuseConfigOnly = true\n", identity=False)
+    _save(backup, "a.md")
+
+    done = _commit(backup, *args)
+
+    assert done.returncode == COMMIT_FAILED
+    assert subjects(backup) == []
+
+
+def test_the_push_still_uses_the_machines_settings(backup, mirror, machine, tmp_path):
+    """It may need `safe.directory` for the disk, or credentials."""
+    pushed = tmp_path / "pre-push-ran"
+    _script(tmp_path / "hooks" / "pre-push", f'touch "{pushed}"')
+    machine(f"[core]\n\thooksPath = {tmp_path / 'hooks'}\n")
+    _save(backup, "a.md")
+
+    assert _commit(backup, CLAUDE_BACKUP_MIRROR=str(mirror)).returncode == 0
+
+    assert pushed.exists()

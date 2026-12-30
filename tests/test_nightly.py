@@ -513,6 +513,19 @@ def test_a_crash_notifies_once(new_unit_night, notified, monkeypatch):
     assert len(notified()) == 1
 
 
+def test_a_machine_without_an_author_is_told_that_the_commit_failed(
+    new_unit_night, out, notified, machine
+):
+    machine("[user]\n\tuseConfigOnly = true\n", identity=False)
+
+    assert new_unit_night() == FAILED_AND_NOTIFIED
+
+    assert subjects(out) == []
+    assert notified() == [
+        "1 failure(s):\nsnapshot: the commit failed, so tonight's changes are not in the history"
+    ]
+
+
 # ----------------------------------------------------------------------- two runs at once
 
 

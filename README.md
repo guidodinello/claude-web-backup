@@ -332,6 +332,17 @@ repo's own checkout. What the history says about each night:
 | Failed, but something changed on disk | `backup <date> (partial: N failure(s))` |
 | Failed, and nothing changed (expired token, no network) | None: the log says no snapshot was made |
 
+**How git is set up on the machine doesn't decide what the history holds.** The backup's git
+ignores the machine's global and system settings and ignore files: a global ignore of `build/`
+can't leave a project called "Build" out, line endings are stored as they are on disk, commits
+aren't signed and global hooks don't run. (A git older than 2.32 still reads the global file, but
+ignores its signing, ignore file and attributes file settings.) The backup folder's own
+`.git/config`, hooks and `info/exclude` still apply, apart from those three settings. Two things
+still come from the machine:
+
+- who the commits are by (`user.*`, `author.*`, `committer.*`, also through `includeIf`);
+- everything the push to the mirror uses, like `safe.directory` or credentials.
+
 **If the commit fails, the night fails**, even if everything was pulled: with pruning on, the
 history is what makes a deletion recoverable. The files stay on disk and the next commit includes
 them. The reason is in the log. After a power cut it can be a leftover `.git/index.lock` in the
