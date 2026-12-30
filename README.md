@@ -182,6 +182,25 @@ failure, when it would stop the whole account. One that only costs an item isn't
 the next run. Neither is an expired/invalid session token: no amount of waiting fixes that. Of
 an account's retried projects, only the first waits like that; the others are tried once.
 
+### What counts as a backup folder
+
+The commit takes everything in the backup folder, so a run first checks that it is one. It is if:
+
+- there is nothing in it but a `.git` and empty folders, as before a first run; or
+- one of its direct subfolders has claude-client's records (`.claude-pull*` files), as every
+  account's folder does. Subfolders called `docs`, `files`, `conversations` or `memory` don't
+  count, so that a folder inside a backup isn't taken for one.
+
+Otherwise nothing is pulled, written or committed, and the run fails saying that the folder has
+other things in it and no earlier backup. The log has its path. A run with `--no-commit` is
+refused too; one with `--out` isn't, because it never commits.
+
+A real backup is only refused if the records of every account were deleted by hand. Git has them:
+
+```bash
+git -C "${CLAUDE_BACKUP_DIR:?}" checkout -- '*/.claude-pull*'
+```
+
 ### Skipped organizations
 
 An account's organizations share its folders. One that claude.ai sends without its

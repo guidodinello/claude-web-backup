@@ -783,3 +783,111 @@ def test_a_project_that_fails_twice_is_one_line_and_a_partial_commit(
         "1 failure(s):",
         f"personal/project: project Project [{P}]: http (500)",
     ]
+
+
+# -------------------------------------------------------------- what counts as a backup folder
+
+NOT_A_BACKUP = (
+    "the backup folder has other things in it and no earlier backup, so nothing was saved. "
+    "Set CLAUDE_BACKUP_DIR to your backup, or to a new or empty folder."
+)
+
+
+def _everything_in(folder: Path) -> dict[str, bytes]:
+    """Every file and folder in it, `.git` included."""
+    return {
+        str(path.relative_to(folder)): path.read_bytes() if path.is_file() else b""
+        for path in folder.rglob("*")
+    }
+
+
+@pytest.fixture
+def wrong_folder(request, server, tmp_path, monkeypatch) -> Path:
+    """A folder that isn't a backup, which CLAUDE_BACKUP_DIR points at by mistake."""
+    folder = tmp_path / "wrong"
+    folder.mkdir()
+    monkeypatch.setenv("CLAUDE_BACKUP_TOKEN_PERSONAL", "synthetic-token")
+    match getattr(request, "param", "other files"):
+        case "other files":
+            (folder / "docs").mkdir()
+            (folder / "docs" / "taxes.txt").write_text("private")
+        case "a link":
+            (folder / "elsewhere").symlink_to(tmp_path)
+        case "another repo":
+            (folder / "main.py").write_text("code")
+            git(folder, "init", "--quiet")
+            git(folder, "add", "-A")
+            git(folder, "commit", "--quiet", "-m", "code")
+        case inside:  # a folder inside a real backup
+            _claude_backup(monkeypatch, "--out", str(folder / "backup"))
+            server.requested.clear()
+            folder = folder / "backup" / inside
+    monkeypatch.setenv("CLAUDE_BACKUP_DIR", str(folder))
+    return folder
+
+
+@pytest.mark.parametrize(
+    "wrong_folder",
+    ["other files", "a link", "another repo", "personal", "personal/project"],
+    indirect=True,
+)
+@pytest.mark.parametrize("args", [("--commit",), ("--no-commit",), ()], ids=str)
+def test_a_folder_that_is_not_a_backup_is_left_alone(
+    server, wrong_folder, monkeypatch, notified, args
+):
+    before = _everything_in(wrong_folder)
+
+    assert _claude_backup(monkeypatch, *args) == FAILED_AND_NOTIFIED
+
+    assert server.requested == []
+    assert _everything_in(wrong_folder) == before
+    assert notified() == [f"1 failure(s):\n{NOT_A_BACKUP}"]
+
+
+def test_the_checkout_is_refused_before_anything_is_pulled_into_it(
+    server, tmp_path, monkeypatch, notified
+):
+    checkout = tmp_path / "checkout"
+    monkeypatch.setattr(backup, "_COMMIT_SCRIPT", fake_checkout(checkout))
+    monkeypatch.setenv("CLAUDE_BACKUP_DIR", str(checkout))
+    monkeypatch.setenv("CLAUDE_BACKUP_TOKEN_PERSONAL", "synthetic-token")
+    before = _everything_in(checkout)
+
+    assert _claude_backup(monkeypatch, "--commit") == FAILED_AND_NOTIFIED
+
+    assert server.requested == []
+    assert _everything_in(checkout) == before
+
+
+def test_a_one_off_copy_can_go_into_any_folder(server, wrong_folder, monkeypatch):
+    assert _claude_backup(monkeypatch, "--out", str(wrong_folder)) == 0
+
+    assert (wrong_folder / "personal/project/project.md").exists()
+
+
+@pytest.mark.parametrize("what", ["nothing", "empty folders", "a repo"])
+def test_a_new_folder_is_backed_up_into(new_unit_night, out, what):
+    if what != "nothing":
+        (out / "personal" / "project").mkdir(parents=True)
+    if what == "a repo":
+        git(out, "init", "--quiet")
+
+    assert new_unit_night() == 0
+
+    assert CHAT_MD in committed(out)
+
+
+@pytest.mark.parametrize("client", ["current", "without organization records"])
+def test_an_earlier_backup_is_recognised_without_its_history(
+    new_unit_night, out, monkeypatch, client
+):
+    """As the first night after the backup was moved, or made before it was a git repo."""
+    _claude_backup(monkeypatch, "--out", str(out))
+    if client != "current":
+        for record in out.rglob(".claude-pull-orgs.json"):
+            record.unlink()
+    (out / "my-notes.txt").write_text("kept beside the backup")
+
+    assert new_unit_night() == 0
+
+    assert {CHAT_MD, "my-notes.txt"} <= committed(out)

@@ -114,6 +114,17 @@ _MEMORY_DIR = "memory"
 # claude-client saves conversation images under `attachments/` in a conversations dir.
 _ATTACHMENTS_DIR = "attachments"
 
+# The client's records of what it pulled: .claude-pull-manifest.json and .claude-pull-orgs.json.
+# Every account's folder has one.
+_CLIENT_RECORDS = ".claude-pull*"
+# Folders inside an account's folder that can have a record too. One of them in the backup folder
+# means that CLAUDE_BACKUP_DIR points inside a backup, not at it.
+_INNER_DIRS = frozenset({"docs", "files", _CONVERSATIONS_DIR, _MEMORY_DIR})
+_NOT_A_BACKUP = (
+    "the backup folder has other things in it and no earlier backup, so nothing was saved. "
+    "Set CLAUDE_BACKUP_DIR to your backup, or to a new or empty folder."
+)
+
 # The pull statuses that mean the local file matches the web.
 _SAVED_STATUSES = frozenset({"created", "updated", "unchanged"})
 
@@ -468,6 +479,8 @@ def _failures_of_run(out_dir: str | Path | None, *, prune: bool, commit: Commit)
         logger.error(failure)
         return [failure]
 
+    # A copy made with --out: it is never committed, so it may go into any folder.
+    one_off = bool(out_dir) and commit is Commit.NEVER
     out_dir = Path(out_dir or _default_out_dir())
     try:
         lock = _lock(out_dir)
@@ -482,6 +495,10 @@ def _failures_of_run(out_dir: str | Path | None, *, prune: bool, commit: Commit)
         logger.error("Can't use the backup folder: %s", exc)
         return [f"can't use the backup folder: {exc.strerror}"]
     try:
+        # Before anything is written: the pull's own records would make the next run accept it.
+        if not one_off and not _is_backup_folder(out_dir):
+            logger.error("%s: %s", out_dir, _NOT_A_BACKUP)
+            return [_NOT_A_BACKUP]
         return _pull_and_commit(accounts, out_dir, prune=prune, commit=commit)
     finally:
         os.close(lock)
@@ -503,6 +520,25 @@ def _lock(out_dir: Path) -> int:
         os.close(folder)
         raise
     return folder
+
+
+def _is_backup_folder(out_dir: Path) -> bool:
+    """True if an account was backed up here before, or there is nothing here yet.
+
+    The commit takes everything in the folder, so a wrong CLAUDE_BACKUP_DIR would put all of it
+    in a history, and maybe on the mirror. A `.git` proves nothing: it could be any repo.
+    """
+    if any(
+        folder.name not in _INNER_DIRS and any(folder.glob(_CLIENT_RECORDS))
+        for folder in out_dir.iterdir()
+    ):
+        return True
+    return all(_has_no_files(path) for path in out_dir.iterdir() if path.name != ".git")
+
+
+def _has_no_files(path: Path) -> bool:
+    """True for a folder with nothing but folders in it. A link counts as a file."""
+    return path.is_dir() and not path.is_symlink() and all(map(_has_no_files, path.iterdir()))
 
 
 def _pull_and_commit(
