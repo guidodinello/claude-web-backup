@@ -85,3 +85,7 @@
   `daemon-reload`. Chosen over `OnFailure=`, which needs a second unit linked by hand and systemd
   251 to know what happened. Also new: a lock against two runs at once, and time limits for the
   push and the night.
+- [x] **Remove `--reconcile`** — done 2026-12-30. The one-time sweep (#9) did its job in
+  September, nothing else called it, and its safety check didn't do what the README said. Git
+  has the code. `--prune` only deletes what a previous manifest lists, so leftovers that no
+  manifest knows, for example after a manifest is reset, are now removed by hand.

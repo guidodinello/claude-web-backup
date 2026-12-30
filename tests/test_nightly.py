@@ -19,7 +19,7 @@ from curl_cffi.requests.exceptions import DNSError, Timeout
 from claude_web_backup import backup
 from claude_web_backup.backup import Commit
 
-from .fake_claude import DEAD_TOKEN, HTML_PAGE, PDF_BYTES, FakeClaude, image, status
+from .fake_claude import DEAD_TOKEN, HTML_PAGE, FakeClaude, image, status
 from .git_repo import SCRIPT, block_commits, break_pushes, committed, fake_checkout, git, subjects
 
 SYSTEMD_UNIT = SCRIPT.parent.parent / "systemd" / "claude-backup.service"
@@ -101,12 +101,6 @@ def old_unit_night(server, out, monkeypatch):
 def night(request):
     """One night. A good or a failed one must end the same under either unit."""
     return request.getfixturevalue(request.param)
-
-
-@pytest.fixture
-def reconcile(server, out, monkeypatch):
-    """By hand: no unit ever runs this."""
-    return lambda: _claude_backup(monkeypatch, "--reconcile")
 
 
 def _assert_history(out: Path, *patterns: str) -> None:
@@ -260,76 +254,6 @@ def test_project_files_without_a_download_never_fail_or_notify(
 
     _assert_history(out, GOOD, GOOD)
     assert notified() == []
-
-
-def _orphans(out: Path) -> tuple[Path, Path]:
-    """A leftover doc no manifest knows, which --reconcile removes, and one in files/."""
-    doc = out / "personal/project/docs/orphan.md"
-    file = out / "personal/project/files/orphan.pdf"
-    doc.write_text("old")
-    file.write_text("old")
-    return doc, file
-
-
-def test_reconcile_is_skipped_when_one_item_was_not_saved(new_unit_night, reconcile, server, out):
-    new_unit_night()
-    doc, file = _orphans(out)
-    server.add_chat("chat-2", "new", project=P)
-    server.faults["/chat-2?"] = status(500)
-
-    assert reconcile() == FAILED_AND_NOTIFIED
-
-    assert doc.exists()
-    assert file.exists()
-
-
-def test_reconcile_after_a_good_night_leaves_project_files_alone(new_unit_night, reconcile, out):
-    new_unit_night()
-    doc, file = _orphans(out)
-
-    assert reconcile() == 0
-
-    assert not doc.exists()
-    assert file.exists()
-    assert (out / "personal/project/files/file-1-report.pdf").read_bytes() == PDF_BYTES
-    assert (out / "personal/project/files/index.md").exists()
-
-
-def test_a_sweep_that_cannot_delete_fails_the_run(
-    new_unit_night, reconcile, out, notified, monkeypatch
-):
-    def refuse(*_args):
-        raise PermissionError(13, "Permission denied")
-
-    monkeypatch.setattr(backup, "_reconcile_account", refuse)
-
-    assert reconcile() == FAILED_AND_NOTIFIED
-
-    assert "personal: reconcile failed" in notified()[0]
-
-
-def test_a_failed_reconcile_run_leaves_its_deletions_to_be_inspected(
-    new_unit_night, reconcile, server, out, monkeypatch
-):
-    """One account is swept while another fails."""
-    new_unit_night()
-    doc, _file = _orphans(out)
-    subprocess.run([str(SCRIPT)], check=True)
-    monkeypatch.setenv("CLAUDE_BACKUP_TOKEN_WORK", "synthetic-token-2")
-    pull_everything = backup.backup_account
-
-    def fail_work(account, *args, **kwargs):
-        if account.slug == "work":
-            return backup.BackupReport(failures=["work: boom"])
-        return pull_everything(account, *args, **kwargs)
-
-    monkeypatch.setattr(backup, "backup_account", fail_work)
-
-    assert reconcile() == FAILED_AND_NOTIFIED
-
-    assert not doc.exists()
-    _assert_history(out, GOOD, GOOD)
-    assert git(out, "status", "--porcelain") == " D personal/project/docs/orphan.md\n"
 
 
 @pytest.mark.parametrize("commit", [Commit.IF_FAILED, Commit.ALWAYS])

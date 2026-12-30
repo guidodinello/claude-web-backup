@@ -25,8 +25,7 @@ manifest-based pruning).
 A failing account, project or single item is reported and skipped rather than aborting the
 whole run, but any failure makes the process exit non-zero: a silent backup is worse than
 none. Failures come from the client's ``not_saved`` lists, plus any error that stopped an
-account, or the whole run, or its snapshot. A failed pull also disables ``--reconcile`` for
-that run, since the manifests the sweep relies on may not reflect the web.
+account, or the whole run, or its snapshot.
 
 The snapshot (``scripts/commit-backup.sh``: a commit, and a push to the mirror if there is one)
 is part of the run: if it can't be made, the run failed. With pruning on, the git history is
@@ -40,15 +39,13 @@ failed run: it never started, it was cut short, or its own notification didn't w
 
 import argparse
 import fcntl
-import json
 import os
-import shutil
 import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from claude_client import (
     AccountPullResult,
@@ -107,35 +104,13 @@ _EXIT_FAILED = 1
 # argparse and a crash of Python use those, and nobody has notified then.
 _EXIT_FAILED_AND_NOTIFIED = 80
 
-# --reconcile sweep: names claude-client's own manifest sidecar plus the one file it writes
-# unconditionally (project.md is tracked in no manifest). Never touched by the sweep.
-_MANIFEST_NAME = ".claude-pull-manifest.json"
-_ALWAYS_KEEP = frozenset(
-    {_MANIFEST_NAME, f"{_MANIFEST_NAME}.tmp", f"{_MANIFEST_NAME}.corrupt", ".git", "project.md"}
-)
-# Sanity tripwire (see _reconcile_account): refuse a sweep that looks like it's reacting to
-# a partial/incorrect manifest rather than genuine web-side deletions.
-_MAX_PRUNE_FRACTION = 0.2
-
-# The standalone-conversations directory lives alongside project dirs at the account level
-# but isn't itself a project, so it never appears in the account's project-slug manifest.
-# Reserved so the sweep never rmtree's it wholesale — it's still swept internally against
-# its own manifest, just like any project's docs/conversations subdir. A project literally
-# named "Conversations" would collide with this reserved name (claude-client's slug
-# resolver has no reserved-name list) — a known, accepted edge case, not engineered around.
-#
-# "memory" is reserved the same way, but the sweep never goes inside it: claude-client's
-# memory pull keeps one manifest per org dir, keyed by remote path, and does its own
-# pruning, so there's no orphan backlog for --reconcile to clean up there.
+# The account-level folders next to the project folders. A project literally named
+# "Conversations" would collide with the first one (claude-client's slug resolver has no
+# reserved-name list): a known, accepted edge case.
 _CONVERSATIONS_DIR = "conversations"
 _MEMORY_DIR = "memory"
-_RESERVED_ACCOUNT_DIRS = frozenset({_CONVERSATIONS_DIR, _MEMORY_DIR})
-
-# claude-client saves conversation images under `conversations/attachments/<conv_uuid>/`,
-# recording each conversation's saved paths (relative to the conversations dir) in its
-# manifest entry's `attachments` field.
+# claude-client saves conversation images under `attachments/` in a conversations dir.
 _ATTACHMENTS_DIR = "attachments"
-_ATTACHMENTS_KEY = "attachments"
 
 # The pull statuses that mean the local file matches the web.
 _SAVED_STATUSES = frozenset({"created", "updated", "unchanged"})
@@ -180,8 +155,6 @@ class BackupReport:
     backed_up: list[str] = field(default_factory=list)
     # One line per item in a `not_saved` list, plus the error that stopped the account, if any.
     failures: list[str] = field(default_factory=list)
-    # Orphans removed by the --reconcile sweep, which is our own code.
-    reconciled: list[str] = field(default_factory=list)
 
     @property
     def pruned(self) -> list[str]:
@@ -413,188 +386,6 @@ def _add_outcomes(account_slug: str, report: BackupReport) -> None:
         )
 
 
-def _load_manifest(directory: Path) -> dict[str, dict] | None:
-    """claude-client's manifest for `directory` as {uuid: entry}, or None if unknown.
-
-    None means "we have no idea what belongs here" — callers must not delete anything
-    in that case. A missing/corrupt manifest is never read as "everything is stale".
-    """
-    path = directory / _MANIFEST_NAME
-    if not path.exists():
-        return None
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError) as exc:
-        logger.warning("Unreadable manifest %s, treating as unknown: %s", path, exc)
-        return None
-    entries = (
-        {uuid: entry for uuid, entry in raw.items() if isinstance(entry, dict)}
-        if isinstance(raw, dict)
-        else None
-    )
-    if entries is None or any(
-        not isinstance(entry.get("filename"), str) for entry in entries.values()
-    ):
-        logger.warning("Unexpected manifest shape in %s, treating as unknown", path)
-        return None
-    return entries
-
-
-def _manifest_filenames(directory: Path) -> set[str] | None:
-    """Filenames claude-client's manifest claims for `directory`, or None if unknown."""
-    entries = _load_manifest(directory)
-    if entries is None:
-        return None
-    return {entry["filename"] for entry in entries.values()}
-
-
-def _attachment_keep_set(entries: dict[str, dict]) -> dict[str, set[str]] | None:
-    """{conv_uuid: {image filename}} the manifest claims under `attachments/`, or None.
-
-    None (fail closed: keep everything under attachments/) unless every entry has a
-    well-formed `attachments` list whose paths are all `attachments/<that uuid>/<name>`.
-    An entry without the field was written by a pre-attachments client, so its images
-    (if any) are simply not known yet.
-    """
-    keep: dict[str, set[str]] = {}
-    for uuid, entry in entries.items():
-        paths = entry.get(_ATTACHMENTS_KEY)
-        if not isinstance(paths, list) or uuid in {"", ".", ".."}:
-            return None
-        names = set()
-        for relpath in paths:
-            if not isinstance(relpath, str):
-                return None
-            parts = PurePosixPath(relpath).parts
-            if len(parts) != 3 or parts[:2] != (_ATTACHMENTS_DIR, uuid):
-                return None
-            names.add(parts[2])
-        keep[uuid] = names
-    return keep
-
-
-def _reconcile_conversations_dir(conversations_dir: Path) -> list[str]:
-    """Sweep a conversations dir and its `attachments/` tree against its manifest.
-
-    `attachments/` itself is never removed wholesale. Inside it, a uuid dir of a
-    conversation absent from the manifest goes, and so does any file not listed for its
-    conversation — but only when the manifest fully describes the attachments (see
-    `_attachment_keep_set`); otherwise nothing under `attachments/` is touched.
-    """
-    entries = _load_manifest(conversations_dir)
-    if entries is None:
-        logger.warning("Reconcile: no manifest in %s — skipping", conversations_dir)
-        return []
-    filenames = {entry["filename"] for entry in entries.values()}
-    removed = _sweep(conversations_dir, filenames | {_ATTACHMENTS_DIR})
-
-    attachments_dir = conversations_dir / _ATTACHMENTS_DIR
-    if not attachments_dir.is_dir():
-        return removed
-    keep = _attachment_keep_set(entries)
-    if keep is None:
-        logger.warning(
-            "Reconcile: manifest in %s doesn't list attachments for every conversation "
-            "(pre-attachments pull?) — leaving %s untouched",
-            conversations_dir,
-            attachments_dir,
-        )
-        return removed
-    removed += _sweep(attachments_dir, set(keep))
-    for uuid, names in sorted(keep.items()):
-        conversation_attachments = attachments_dir / uuid
-        if conversation_attachments.is_dir():
-            removed += _sweep(conversation_attachments, names)
-    return removed
-
-
-def _sweep(directory: Path, keep: set[str]) -> list[str]:
-    """Delete children of `directory` absent from `keep`/`_ALWAYS_KEEP`. Returns removed paths."""
-    removed = []
-    for child in sorted(directory.iterdir()):
-        if child.name in _ALWAYS_KEEP or child.name in keep:
-            continue
-        logger.info("Reconcile: removing orphan %s", child)
-        if child.is_dir():
-            shutil.rmtree(child)
-        else:
-            child.unlink()
-        removed.append(str(child))
-    return removed
-
-
-def _reconcile_account(account_dir: Path, backup_root: Path) -> list[str]:
-    """Delete anything under `account_dir` that no pull manifest claims.
-
-    Requires a just-completed, fully successful pull for this account, so the manifests
-    it wrote reflect the web as of now — callers must gate on that (see run_backup).
-    Never touches `.git`, `project.md`, or manifest sidecars; skips (never deletes) any
-    subtree with no manifest, since a missing manifest means the sweep has no reliable
-    knowledge of what belongs there. Never looks inside a project's `files/`: the client
-    prunes that folder itself, and may keep an old copy there on purpose.
-    """
-    account_dir = account_dir.resolve()
-    backup_root = backup_root.resolve()
-    if account_dir.parent != backup_root or not account_dir.is_dir():
-        logger.error(
-            "Reconcile: refusing to sweep %s — not a direct account dir under %s",
-            account_dir,
-            backup_root,
-        )
-        return []
-
-    project_slugs = _manifest_filenames(account_dir)
-    if project_slugs is None:
-        logger.error(
-            "Reconcile: no %s in %s — run a normal backup first to seed manifests.",
-            _MANIFEST_NAME,
-            account_dir,
-        )
-        return []
-
-    existing_project_dirs = [
-        p
-        for p in account_dir.iterdir()
-        if p.is_dir() and p.name != ".git" and p.name not in _RESERVED_ACCOUNT_DIRS
-    ]
-    if len(project_slugs) < len(existing_project_dirs) * (1 - _MAX_PRUNE_FRACTION):
-        logger.error(
-            "Reconcile: refusing to sweep %s — manifest names only %d of %d project dirs "
-            "(more than %.0f%% would be removed); this looks like a partial pull, not "
-            "genuine web-side deletions.",
-            account_dir,
-            len(project_slugs),
-            len(existing_project_dirs),
-            _MAX_PRUNE_FRACTION * 100,
-        )
-        return []
-
-    removed = _sweep(account_dir, project_slugs | _RESERVED_ACCOUNT_DIRS)
-    for slug in sorted(project_slugs):
-        project_dir = account_dir / slug
-        if not project_dir.is_dir():
-            continue
-        docs_dir = project_dir / "docs"
-        if docs_dir.is_dir():
-            names = _manifest_filenames(docs_dir)
-            if names is None:
-                logger.warning("Reconcile: no manifest in %s — skipping", docs_dir)
-            else:
-                removed += _sweep(docs_dir, names)
-        if (project_dir / _CONVERSATIONS_DIR).is_dir():
-            removed += _reconcile_conversations_dir(project_dir / _CONVERSATIONS_DIR)
-
-    # Account-level standalone conversations: reserved from wholesale removal above, but
-    # still swept internally against its own manifest — same treatment as a project's
-    # conversations subdir, just one level up.
-    standalone_dir = account_dir / _CONVERSATIONS_DIR
-    if standalone_dir.is_dir():
-        removed += _reconcile_conversations_dir(standalone_dir)
-
-    logger.info("Reconcile: %d orphan(s) removed under %s", len(removed), account_dir)
-    return removed
-
-
 def _notify(message: str) -> bool:
     """Show a desktop notification. False if it wasn't shown, e.g. without a desktop."""
     # SubprocessError covers TimeoutExpired: a hung notify-send (e.g. right after resume,
@@ -641,27 +432,10 @@ def _snapshot(out_dir: Path, failure_count: int) -> list[str]:
     return _SNAPSHOT_FAILURES.get(code, [_SNAPSHOT_NOT_RUN])
 
 
-def _reconcile_after(report: BackupReport, account: Account, out_dir: Path) -> None:
-    """Run the --reconcile sweep for an account, unless something in it was not saved."""
-    if not report.ok:
-        logger.error(
-            "Reconcile: skipping account '%s' — it had failures this run, so its "
-            "manifests may not reflect the web.",
-            account.slug,
-        )
-        return
-    try:
-        report.reconciled = _reconcile_account(out_dir / account.slug, out_dir)
-    except OSError as exc:
-        logger.exception("Reconcile: account '%s' failed: %s", account.slug, exc)
-        report.failures.append(f"{account.slug}: reconcile failed: {exc}")
-
-
 def run_backup(
     out_dir: str | Path | None = None,
     *,
     prune: bool = False,
-    reconcile: bool = False,
     commit: Commit = Commit.NEVER,
 ) -> int:
     """Back up every configured account. Returns a process exit code.
@@ -669,15 +443,13 @@ def run_backup(
     Whatever fails ends here, in one notification: the pull, the snapshot, or what kept them
     from starting.
     """
-    failures = _failures_of_run(out_dir, prune=prune, reconcile=reconcile, commit=commit)
+    failures = _failures_of_run(out_dir, prune=prune, commit=commit)
     if not failures:
         return 0
     return _EXIT_FAILED_AND_NOTIFIED if _notify(_notification(failures)) else _EXIT_FAILED
 
 
-def _failures_of_run(
-    out_dir: str | Path | None, *, prune: bool, reconcile: bool, commit: Commit
-) -> list[str]:
+def _failures_of_run(out_dir: str | Path | None, *, prune: bool, commit: Commit) -> list[str]:
     """Do the whole run. Returns one line per failure, already logged."""
     # Before touching the disk: without the unit's env file there are no tokens, but no
     # CLAUDE_BACKUP_DIR either, and the default folder isn't where the backup is.
@@ -703,7 +475,7 @@ def _failures_of_run(
         logger.error("Can't use the backup folder: %s", exc)
         return [f"can't use the backup folder: {exc.strerror}"]
     try:
-        return _pull_and_commit(accounts, out_dir, prune=prune, reconcile=reconcile, commit=commit)
+        return _pull_and_commit(accounts, out_dir, prune=prune, commit=commit)
     finally:
         os.close(lock)
 
@@ -727,18 +499,13 @@ def _lock(out_dir: Path) -> int:
 
 
 def _pull_and_commit(
-    accounts: list[Account], out_dir: Path, *, prune: bool, reconcile: bool, commit: Commit
+    accounts: list[Account], out_dir: Path, *, prune: bool, commit: Commit
 ) -> list[str]:
     """Pull every account, then make the snapshot. Returns one line per failure, logged."""
     if prune:
         logger.info("Prune enabled: items removed on the web will be deleted locally.")
 
-    reports: list[BackupReport] = []
-    for account in accounts:
-        report = backup_account(account, out_dir, prune=prune)
-        if reconcile:
-            _reconcile_after(report, account, out_dir)
-        reports.append(report)
+    reports = [backup_account(account, out_dir, prune=prune) for account in accounts]
 
     not_saved = [failure for report in reports for failure in report.failures]
     if not_saved:
@@ -757,14 +524,11 @@ def _pull_and_commit(
 
     logger.info(
         "Backup complete: %d project(s), %d standalone conversation(s), %d memory file(s) "
-        "across %d account(s)%s.",
+        "across %d account(s).",
         sum(len(report.backed_up) for report in reports),
         sum(report.standalone_conversations for report in reports),
         sum(report.memory_files for report in reports),
         len(accounts),
-        f", {sum(len(report.reconciled) for report in reports)} orphan(s) reconciled"
-        if reconcile
-        else "",
     )
     return []
 
@@ -798,16 +562,6 @@ def _build_parser() -> argparse.ArgumentParser:
             f"also enabled by {_PRUNE_ENV}=1)"
         ),
     )
-    parser.add_argument(
-        "--reconcile",
-        action="store_true",
-        help=(
-            "One-time sweep: delete anything on disk absent from the pull manifests. "
-            "Requires a prior --prune (or plain) run to have written the manifests. "
-            "Implies --prune. Run once, inspect the git diff, then stop using it. "
-            "Never commits, even if it fails, so there is a diff to inspect."
-        ),
-    )
     committing = parser.add_mutually_exclusive_group()
     committing.add_argument(
         "--commit",
@@ -821,8 +575,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--no-commit",
         action="store_true",
         help=(
-            "Don't commit what was saved if the run fails, to inspect it first. Implied by "
-            "--out and --reconcile."
+            "Don't commit what was saved if the run fails, to inspect it first. Implied by --out."
         ),
     )
     return parser
@@ -832,15 +585,14 @@ def main() -> None:
     init_logging()
     parser = _build_parser()
     args = parser.parse_args()
-    prune = args.prune or args.reconcile or _env_flag(_PRUNE_ENV)
+    prune = args.prune or _env_flag(_PRUNE_ENV)
     commit = Commit.ALWAYS if args.commit else Commit.IF_FAILED
-    # --out is a one-off copy: it must not become a git repo, or be pushed to the mirror. What
-    # --reconcile deletes is meant to be inspected first.
-    if args.no_commit or args.out is not None or args.reconcile:
+    # --out is a one-off copy: it must not become a git repo, or be pushed to the mirror.
+    if args.no_commit or args.out is not None:
         if args.commit:
-            parser.error("--commit can't be used with --out or --reconcile, which never commit")
+            parser.error("--commit can't be used with --out, which never commits")
         commit = Commit.NEVER
-    raise SystemExit(run_backup(args.out, prune=prune, reconcile=args.reconcile, commit=commit))
+    raise SystemExit(run_backup(args.out, prune=prune, commit=commit))
 
 
 if __name__ == "__main__":

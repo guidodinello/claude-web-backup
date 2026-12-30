@@ -61,14 +61,12 @@ Memory: Claude.ai moved memory to per-entry files (the Memory panel's list) on
 entries keep the project uuid in their path. The `## Memory` section in each
 `project.md` comes from the old single-blob endpoint; for migrated projects it's labelled
 a frozen pre-migration snapshot. A memory file that fails to download, or whose path
-claude-client rejects as unsafe, counts as a failure. `--reconcile` never
-touches `memory/`, since its own pull keeps a manifest and prunes it.
+claude-client rejects as unsafe, counts as a failure.
 
 Note: a project literally named "Conversations" would slugify to `{project-slug}` =
 `conversations`, colliding with the reserved account-level directory above (claude-client's
 slug resolver has no reserved-name list). A known, accepted edge case — none of this
-account's projects hit it — rather than something engineered around. `--reconcile` is
-hardened so it can never delete the `conversations/` directory outright either way.
+account's projects hit it — rather than something engineered around.
 
 Images are claude-client's compressed webp previews (no endpoint for the original upload is
 known). The per-conversation directory is keyed on the conversation uuid, so a renamed
@@ -80,8 +78,7 @@ docs. A PDF is the original; an image is a copy claude.ai converted, marked `.co
 because its original isn't offered. Some files, like spreadsheets, have no download at all:
 they're only named in `index.md` as `[File not downloaded: …]`. That isn't a failure. The log
 mentions them every night, the exit code and the notification never do. A file is never
-rewritten, so git stores it once. `--reconcile` never looks inside `files/`; `--prune` does
-delete there what's gone from the web.
+rewritten, so git stores it once. `--prune` deletes there what's gone from the web.
 
 `{account_slug}` comes from the `CLAUDE_BACKUP_TOKEN_<SLUG>` env var name (lowercased).
 `{project-slug}` is the sanitized project name (`claude_client.render.slugify`), kept stable
@@ -152,7 +149,7 @@ the service again when the manual one ends. A crash or a power cut never leaves 
 **What was saved is committed anyway**, as a partial snapshot (see "Git-versioned history").
 To look at the files before anything commits them, add `--no-commit`. A manual run without
 failures doesn't commit unless you add `--commit`, like the nightly one does. A run with `--out`
-or `--reconcile` never commits.
+never commits.
 
 An item that failed keeps its previous local copy and is tried again on the next run, so one
 that fails permanently fails every nightly run until it succeeds or is gone from the web. A
@@ -174,40 +171,27 @@ the next run. Neither is an expired/invalid session token: no amount of waiting 
 
 ## Pruning
 
-Off by default. Two ways to enable it:
-
-- `--prune` (or set `CLAUDE_BACKUP_PRUNE=1` in `.env.backup`, which the nightly systemd run
-  reads via `EnvironmentFile`) — threads `prune=True` into both `pull_all` and
-  `pull_standalone`. claude-client deletes local docs/conversations/project-dirs (and
-  standalone conversations) removed on the web, tracked via its own
-  `.claude-pull-manifest.json` manifests. A project whose own pull fails that run is never
-  pruned, even with this on — its manifest entry is carried forward unchanged.
-- `--reconcile` — this repo's own one-time sweep, for cleaning up orphans that accumulated
-  *before* manifests existed (see the gotcha below). Deletes any project folder, doc or
-  conversation on disk that no manifest claims, including stale standalone conversations. It
-  doesn't look inside the `files/` of a project that still exists. The account-level
-  `conversations/` directory itself is reserved and never removed wholesale, even though
-  it never appears in the project manifest. Skipped entirely (with an error, and the run fails)
-  for an account with any failure, even a single item, since the manifests it just wrote may
-  not reflect the web. It also refuses to run if the manifest looks implausibly short (a sanity
-  tripwire against sweeping on a partial/broken pull) — see `_reconcile_account` in
-  `backup.py`. A `--reconcile` run never commits, even if it fails, so you can inspect what
-  it deleted first. The next nightly run commits it.
-
-  Inside each conversations dir, `attachments/` is likewise never removed wholesale. Within
-  it, the sweep removes a `{conversation-uuid}/` dir whose conversation is absent from that
-  dir's manifest, and any image file not listed in its conversation's `attachments` field.
-  It fails closed: if the manifest is missing or unreadable, or any entry lacks a
-  well-formed `attachments` field (a manifest written by a pre-attachments claude-client),
-  nothing under `attachments/` is touched — the `.md` sweep still runs. Docs dirs have no
-  attachments and are swept as before.
+Off by default. Enable it with `--prune`, or by setting `CLAUDE_BACKUP_PRUNE=1` in
+`.env.backup`, which the nightly systemd run reads via `EnvironmentFile`. Either one threads
+`prune=True` into `pull_all`, `pull_standalone` and `memory.pull`. claude-client deletes local
+docs/conversations/project-dirs (and standalone conversations and memory files) removed on the
+web, tracked via its own `.claude-pull-manifest.json` manifests. A project whose own pull fails
+that run is never pruned, even with this on — its manifest entry is carried forward unchanged.
 
 **Gotcha: the first `--prune` run only seeds manifests, it doesn't delete anything.**
 claude-client's prune only removes entries that were in a *previous* manifest; a mirror with
 no manifests yet (e.g. this repo's history before this feature) has nothing to diff against.
-That first run is harmless and necessary — after it, `--prune` prunes going forward. Any
-orphans that predate the first manifest are cleaned up once via `--reconcile`, not by
-`--prune`.
+That first run is harmless and necessary — after it, `--prune` prunes going forward.
+
+**Gotcha: `--prune` can leave files behind.** It only deletes what the previous manifest lists
+and the web no longer has. For a gone project, or a gone chat's images, that's the whole folder.
+A leftover anywhere else that no manifest knows stays until you delete it by hand. That happens
+when:
+
+- the file was there before the first manifest;
+- a manifest is deleted, or is corrupt (claude-client renames it to `.corrupt` and starts over);
+- a doc or chat was renamed on the web, and a run without `--prune` pulled it;
+- `--prune` couldn't fully delete a gone project's folder.
 
 **Gotcha: the first run after updating from a claude-client older than `be702f7` fetches every
 chat once and makes one large commit.** Older versions left content out of the chats (pasted
@@ -231,9 +215,7 @@ git -C "${CLAUDE_BACKUP_DIR:?}" checkout -- . && git -C "${CLAUDE_BACKUP_DIR:?}"
 `:?` stops the command when `CLAUDE_BACKUP_DIR` isn't set in your shell. Without it, `git -C ""`
 runs in the current folder, and the undo would throw away uncommitted work there.
 
-`--reconcile` logs every path it removes at INFO before deleting it, so the journal is a
-readable record even after it's committed. Recovering something pruned in error, any time
-after it's committed:
+Recovering something pruned in error, any time after it's committed:
 
 ```bash
 git -C "${CLAUDE_BACKUP_DIR:?}" log --diff-filter=D --name-only   # find which commit deleted it
