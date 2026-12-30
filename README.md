@@ -173,10 +173,10 @@ the next run. Neither is an expired/invalid session token: no amount of waiting 
 
 Off by default. Enable it with `--prune`, or by setting `CLAUDE_BACKUP_PRUNE=1` in
 `.env.backup`, which the nightly systemd run reads via `EnvironmentFile`. Either one threads
-`prune=True` into both `pull_all` and `pull_standalone`. claude-client deletes local
-docs/conversations/project-dirs (and standalone conversations) removed on the web, tracked via
-its own `.claude-pull-manifest.json` manifests. A project whose own pull fails that run is
-never pruned, even with this on — its manifest entry is carried forward unchanged.
+`prune=True` into `pull_all`, `pull_standalone` and `memory.pull`. claude-client deletes local
+docs/conversations/project-dirs (and standalone conversations and memory files) removed on the
+web, tracked via its own `.claude-pull-manifest.json` manifests. A project whose own pull fails
+that run is never pruned, even with this on — its manifest entry is carried forward unchanged.
 
 **Gotcha: the first `--prune` run only seeds manifests, it doesn't delete anything.**
 claude-client's prune only removes entries that were in a *previous* manifest; a mirror with
