@@ -513,6 +513,19 @@ def test_a_crash_notifies_once(new_unit_night, notified, monkeypatch):
     assert len(notified()) == 1
 
 
+def test_a_machine_without_an_author_is_told_that_the_commit_failed(
+    new_unit_night, out, notified, machine
+):
+    machine("[user]\n\tuseConfigOnly = true\n", identity=False)
+
+    assert new_unit_night() == FAILED_AND_NOTIFIED
+
+    assert subjects(out) == []
+    assert notified() == [
+        "1 failure(s):\nsnapshot: the commit failed, so tonight's changes are not in the history"
+    ]
+
+
 # ----------------------------------------------------------------------- two runs at once
 
 
@@ -684,3 +697,335 @@ def test_an_organization_that_only_the_projects_remember_is_still_reported(
             "1 failure(s):",
             f"personal: organization {ORG_2}: listing gone (no chat)",
         ]
+
+
+# ----------------------------------------------------------------------- retrying a project
+
+# What fails a project -> the URL that does: the pull stops halfway, or only its project.md is
+# missed.
+FAILS_A_PROJECT = {"docs listing": "/projects/{}/docs", "memory": "?project_uuid={}&"}
+
+
+def _at_the_retry_wait(monkeypatch, server, change) -> list[int]:
+    """Calls `change` when the run waits to retry. Returns how much had been asked by then."""
+    asked: list[int] = []
+
+    def sleep(seconds: float) -> None:
+        if seconds == backup._PROJECT_RETRY_BACKOFF_SECONDS:
+            asked.append(len(server.requested))
+            change()
+
+    monkeypatch.setattr(backup.time, "sleep", sleep)
+    return asked
+
+
+def _tree(root: Path) -> dict[str, bytes]:
+    """Every file of a backup folder, manifests included."""
+    return {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file() and ".git" not in path.relative_to(root).parts
+    }
+
+
+@pytest.mark.parametrize("prune", ["", "1"], ids=["keeping", "pruning"])
+@pytest.mark.parametrize("project", [P, "p2"], ids=["org-1", "org-2"])
+@pytest.mark.parametrize("what", FAILS_A_PROJECT)
+def test_a_retried_project_ends_like_a_clean_pull_and_nothing_else_is_asked_again(
+    night, server, second_org, out, tmp_path, monkeypatch, notified, what, project, prune
+):
+    monkeypatch.setenv("CLAUDE_BACKUP_PRUNE", prune)
+    clean = tmp_path / "clean"
+    server.add_doc(project, "doc-gone", "gone.md", content="deleted on the web later")
+    night()
+    _claude_backup(monkeypatch, "--out", str(clean))
+    server.docs[project].pop()
+    _claude_backup(monkeypatch, "--out", str(clean))
+    server.faults[FAILS_A_PROJECT[what].format(project)] = status(500)
+    waited = _at_the_retry_wait(monkeypatch, server, server.faults.clear)
+
+    assert night() == 0
+
+    assert _tree(out) == _tree(clean)
+    after = server.requested[waited[0] :]
+    standalone = next(i for i, url in enumerate(after) if "/chat_conversations?" in url)
+    retry = after[:standalone]
+    assert retry
+    assert all(project in url for url in retry), retry
+    assert notified() == []
+
+
+def test_the_retry_cannot_break_a_project_that_was_fine(
+    night, server, second_org, monkeypatch, notified
+):
+    def fail_the_other_one() -> None:
+        server.faults.clear()
+        server.faults["/projects/p2"] = status(500)
+
+    server.faults[f"/projects/{P}/docs"] = status(500)
+    _at_the_retry_wait(monkeypatch, server, fail_the_other_one)
+
+    assert night() == 0
+
+    assert notified() == []
+
+
+def test_a_project_that_fails_twice_is_one_line_and_a_partial_commit(
+    night, server, second_org, out, notified
+):
+    server.faults[f"/projects/{P}/docs"] = status(500)
+
+    assert night() == FAILED_AND_NOTIFIED
+
+    _assert_history(out, _partial(1))
+    assert sum(f"/projects/{P}/docs" in url for url in server.requested) == 2
+    assert "personal/second/project.md" in committed(out)
+    assert notified()[0].splitlines() == [
+        "1 failure(s):",
+        f"personal/project: project Project [{P}]: http (500)",
+    ]
+
+
+# -------------------------------------------------------------- what counts as a backup folder
+
+NOT_A_BACKUP = (
+    "the backup folder has other things in it and no earlier backup, so nothing was saved. "
+    "Set CLAUDE_BACKUP_DIR to your backup, or to a new or empty folder."
+)
+
+
+def _everything_in(folder: Path) -> dict[str, bytes]:
+    """Every file and folder in it, `.git` included."""
+    return {
+        str(path.relative_to(folder)): path.read_bytes() if path.is_file() else b""
+        for path in folder.rglob("*")
+    }
+
+
+@pytest.fixture
+def wrong_folder(request, server, tmp_path, monkeypatch) -> Path:
+    """A folder that isn't a backup, which CLAUDE_BACKUP_DIR points at by mistake."""
+    folder = tmp_path / "wrong"
+    folder.mkdir()
+    monkeypatch.setenv("CLAUDE_BACKUP_TOKEN_PERSONAL", "synthetic-token")
+    match getattr(request, "param", "other files"):
+        case "other files":
+            (folder / "docs").mkdir()
+            (folder / "docs" / "taxes.txt").write_text("private")
+        case "a link":
+            (folder / "elsewhere").symlink_to(tmp_path)
+        case "another repo":
+            (folder / "main.py").write_text("code")
+            git(folder, "init", "--quiet")
+            git(folder, "add", "-A")
+            git(folder, "commit", "--quiet", "-m", "code")
+        case inside:  # a folder inside a real backup
+            _claude_backup(monkeypatch, "--out", str(folder / "backup"))
+            server.requested.clear()
+            folder = folder / "backup" / inside
+    monkeypatch.setenv("CLAUDE_BACKUP_DIR", str(folder))
+    return folder
+
+
+@pytest.mark.parametrize(
+    "wrong_folder",
+    [
+        "other files",
+        "a link",
+        "another repo",
+        "personal",
+        "personal/project",
+        "personal/conversations",
+        "personal/memory",
+    ],
+    indirect=True,
+)
+@pytest.mark.parametrize("args", [("--commit",), ("--no-commit",), ()], ids=str)
+def test_a_folder_that_is_not_a_backup_is_left_alone(
+    server, wrong_folder, monkeypatch, notified, args
+):
+    before = _everything_in(wrong_folder)
+
+    assert _claude_backup(monkeypatch, *args) == FAILED_AND_NOTIFIED
+
+    assert server.requested == []
+    assert _everything_in(wrong_folder) == before
+    assert notified() == [f"1 failure(s):\n{NOT_A_BACKUP}"]
+
+
+@pytest.fixture
+def unreadable():
+    """Makes a folder that can't be looked into, like a disk's lost+found."""
+    folders: list[Path] = []
+
+    def make(folder: Path) -> None:
+        folder.mkdir()
+        folder.chmod(0)
+        folders.append(folder)
+
+    yield make
+    for folder in folders:
+        folder.chmod(0o755)
+
+
+def test_a_backup_next_to_a_folder_that_cannot_be_read_is_still_one(
+    new_unit_night, out, unreadable
+):
+    new_unit_night()
+    unreadable(out / "lost+found")
+
+    assert new_unit_night() == 0
+
+
+def test_a_folder_that_cannot_be_read_is_not_taken_for_an_empty_one(
+    server, out, monkeypatch, notified, unreadable
+):
+    out.mkdir()
+    unreadable(out / "private")
+
+    assert _claude_backup(monkeypatch, "--commit") == FAILED_AND_NOTIFIED
+
+    assert server.requested == []
+    assert notified() == [f"1 failure(s):\n{NOT_A_BACKUP}"]
+
+
+def test_the_checkout_is_refused_before_anything_is_pulled_into_it(
+    server, tmp_path, monkeypatch, notified
+):
+    checkout = tmp_path / "checkout"
+    monkeypatch.setattr(backup, "_COMMIT_SCRIPT", fake_checkout(checkout))
+    monkeypatch.setenv("CLAUDE_BACKUP_DIR", str(checkout))
+    monkeypatch.setenv("CLAUDE_BACKUP_TOKEN_PERSONAL", "synthetic-token")
+    before = _everything_in(checkout)
+
+    assert _claude_backup(monkeypatch, "--commit") == FAILED_AND_NOTIFIED
+
+    assert server.requested == []
+    assert _everything_in(checkout) == before
+
+
+def test_a_one_off_copy_can_go_into_any_folder(server, wrong_folder, monkeypatch):
+    assert _claude_backup(monkeypatch, "--out", str(wrong_folder)) == 0
+
+    assert (wrong_folder / "personal/project/project.md").exists()
+
+
+@pytest.mark.parametrize("what", ["nothing", "empty folders", "a repo"])
+def test_a_new_folder_is_backed_up_into(new_unit_night, out, what):
+    if what != "nothing":
+        (out / "personal" / "project").mkdir(parents=True)
+    if what == "a repo":
+        git(out, "init", "--quiet")
+
+    assert new_unit_night() == 0
+
+    assert CHAT_MD in committed(out)
+
+
+@pytest.mark.parametrize("client", ["current", "without organization records"])
+def test_an_earlier_backup_is_recognised_without_its_history(
+    new_unit_night, out, monkeypatch, client
+):
+    """As the first night after the backup was moved, or made before it was a git repo."""
+    _claude_backup(monkeypatch, "--out", str(out))
+    if client != "current":
+        for record in out.rglob(".claude-pull-orgs.json"):
+            record.unlink()
+    (out / "my-notes.txt").write_text("kept beside the backup")
+
+    assert new_unit_night() == 0
+
+    assert {CHAT_MD, "my-notes.txt"} <= committed(out)
+
+
+# ---------------------------------------------------------------- leftovers of a killed run
+
+
+def test_what_a_killed_run_left_half_written_is_not_in_the_next_snapshot(
+    new_unit_night, out, tmp_path, caplog
+):
+    new_unit_night()
+    old = out / "personal/project/docs/.claude-pull.part"
+    old.write_text("half a doc")
+    git(out, "add", "-A")
+    git(out, "commit", "--quiet", "-m", "from before leftovers were deleted")
+    new = [
+        out / "personal/.claude-pull-manifest.json.tmp",
+        out / "personal/conversations/.claude-pull.part",
+    ]
+    for leftover in new:
+        leftover.write_text("half")
+    # None of these is a leftover: a link, what is behind one, and git's own files.
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / ".claude-pull.part").write_text("not ours")
+    (out / "personal/linked").symlink_to(elsewhere)
+    (out / "personal/.claude-pull.part").symlink_to(elsewhere / ".claude-pull.part")
+    (out / ".git/.claude-pull.part").write_text("git's")
+    caplog.set_level(logging.INFO, logger="claude_web_backup.backup")
+
+    assert new_unit_night() == 0
+
+    assert not any(path.exists() for path in [old, *new])
+    assert {name for name in committed(out) if name.endswith((".part", ".tmp"))} == {
+        "personal/.claude-pull.part"  # the link itself
+    }
+    assert (elsewhere / ".claude-pull.part").read_text() == "not ours"
+    assert (out / ".git/.claude-pull.part").exists()
+    [line] = [r.getMessage() for r in caplog.records if "half written" in r.getMessage()]
+    assert "3 file(s)" in line
+    assert "personal" not in line
+
+
+def test_a_one_off_copy_deletes_nothing(server, wrong_folder, monkeypatch):
+    (wrong_folder / ".claude-pull.part").write_text("someone's")
+
+    _claude_backup(monkeypatch, "--out", str(wrong_folder))
+
+    assert (wrong_folder / ".claude-pull.part").exists()
+
+
+def test_a_run_that_will_not_commit_deletes_nothing(server, out, monkeypatch):
+    _claude_backup(monkeypatch, "--commit")
+    leftover = out / "personal/.claude-pull.part"
+    leftover.write_text("half")
+
+    assert _claude_backup(monkeypatch, "--no-commit") == 0
+
+    assert leftover.exists()
+
+
+def test_a_first_run_killed_at_its_first_file_does_not_block_the_next(new_unit_night, out):
+    (out / "personal").mkdir(parents=True)
+    (out / "personal/.claude-pull.part").write_text("half a record")
+
+    assert new_unit_night() == 0
+
+    assert CHAT_MD in committed(out)
+
+
+def test_a_half_written_file_is_not_taken_for_a_record(server, out, monkeypatch, tmp_path):
+    """Or a project's folder would make the folder above it look like a backup."""
+    _claude_backup(monkeypatch, "--out", str(out))
+    (out / "personal/project/.claude-pull.part").write_text("half a project.md")
+    monkeypatch.setenv("CLAUDE_BACKUP_DIR", str(out / "personal"))
+
+    assert _claude_backup(monkeypatch) == FAILED_AND_NOTIFIED
+
+
+@pytest.mark.parametrize("slug", ["conversations", "docs", "files", "memory"])
+def test_an_account_named_like_a_folder_inside_a_backup_is_refused(
+    server, out, monkeypatch, notified, slug
+):
+    """Its folder would not be taken for an account's, so the next run would refuse the backup."""
+    monkeypatch.setenv(f"CLAUDE_BACKUP_TOKEN_{slug.upper()}", "synthetic-token")
+
+    assert _claude_backup(monkeypatch, "--commit") == FAILED_AND_NOTIFIED
+
+    assert server.requested == []
+    assert not out.exists()
+    assert notified() == [
+        f"1 failure(s):\nno account can be named {slug}, so nothing was saved. Rename "
+        f"CLAUDE_BACKUP_TOKEN_{slug.upper()}, and the {slug} folder in the backup folder if "
+        "there is one, to the same new name (the folder's in lowercase)."
+    ]

@@ -29,6 +29,29 @@ def _isolated_git(monkeypatch):
         monkeypatch.setenv(f"GIT_{role}_EMAIL", "test@example.invalid")
 
 
+@pytest.fixture
+def machine(tmp_path_factory, monkeypatch) -> Callable[..., Path]:
+    """The git settings of a real machine, which the isolation above hides: a home folder with a
+    global config, and no identity in the environment. Call it with more of that config, or with
+    `identity=False` for one that names no author. Returns the home folder.
+    """
+    home: Path = tmp_path_factory.mktemp("home")
+    monkeypatch.setenv("HOME", str(home))
+    for name in ("XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "EMAIL"):
+        monkeypatch.delenv(name, raising=False)
+    for role in ("AUTHOR", "COMMITTER"):
+        for part in ("NAME", "EMAIL"):
+            monkeypatch.delenv(f"GIT_{role}_{part}")
+
+    def configure(more: str = "", *, identity: bool = True) -> Path:
+        author = "[user]\n\tname = Machine\n\temail = machine@example.invalid\n"
+        (home / ".gitconfig").write_text((author if identity else "") + more)
+        return home
+
+    configure()
+    return configure
+
+
 @pytest.fixture(autouse=True)
 def _no_backup_config(monkeypatch):
     """Never inherit a real token, output folder or mirror from the shell running the tests."""

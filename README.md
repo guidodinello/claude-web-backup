@@ -17,8 +17,8 @@ orchestration, config, and scheduling on top of it.
   accumulate-only. Pass `--prune` (see below) to also delete local files/directories removed
   on the web; the SDK does the deleting, tracked via a `.claude-pull-manifest.json` sidecar
   it writes alongside each pulled directory. All the multi-org scoping is handled inside the
-  SDK; this project just calls it once per account (twice if a project failed) and reads what
-  it returns.
+  SDK; this project calls it once per account, then `ClaudeClient.projects.pull` once for each
+  project that failed, and reads what they return.
 - `ClaudeClient.conversations.pull_standalone(out_dir, prune=...)` — pulls every
   conversation that doesn't belong to any project, account-wide across every chat-capable
   org, into one flat `conversations/` directory per account. Same incremental/prune
@@ -112,7 +112,8 @@ CLAUDE_BACKUP_DIR=/home/guido/claude-backup
 ```
 
 One `CLAUDE_BACKUP_TOKEN_<SLUG>` per account to back up — add or remove accounts by
-adding/removing env vars, no code changes needed. Tokens expire after some weeks; when
+adding/removing env vars, no code changes needed. `<SLUG>` can't be `docs`, `files`, `memory` or
+`conversations`: a run with one of those saves nothing and says how to rename it. Tokens expire after some weeks; when
 they do, the backup run fails loudly (see below) and you re-paste fresh tokens here.
 
 Currently only the personal account is backed up — the work token is deliberately left
@@ -158,9 +159,10 @@ that fails permanently fails every nightly run until it succeeds or is gone from
 failed image doesn't cost its conversation, which is written with an
 `[Image not downloaded: …]` placeholder.
 
-If a whole project failed, or its `project.md`, the account pull is repeated once, 10 seconds
-later, and the second result counts. A single failed chat or doc doesn't trigger that: it waits
-for the next run.
+If a whole project failed, or its `project.md`, that project is pulled once more on its own,
+10 seconds later. Nothing else is asked for again. The second result counts, unless that pull
+stops with an error: then the first one stands. A single failed chat or doc doesn't trigger any
+of this: it waits for the next run.
 
 An answer from claude.ai without its main field, like a listing that isn't a list or a chat
 without its messages, is a failure too, not an empty result: the old copy stays.
@@ -177,8 +179,35 @@ git: `git -C "${CLAUDE_BACKUP_DIR:?}" log -p -- <path of the chat>`.
 A transient network error (DNS not resolving, connection refused, timeout — e.g. the
 nightly timer firing right as the machine wakes up, before Wi-Fi has actually come up) is
 retried with exponential backoff (4 attempts, starting at 5s) before being counted as a
-failure, when it would stop the whole account. One that only costs an item isn't retried until
-the next run. Neither is an expired/invalid session token: no amount of waiting fixes that.
+failure, when it would stop the whole account: in the pull of all projects, of the standalone
+chats or of the memory files, where an HTTP error answer is retried the same way. One that only
+costs an item isn't retried until the next run. Neither is an expired/invalid session token: no
+amount of waiting fixes that. Of an account's retried projects, only the first waits like that,
+and only for a network error: an error answer, like a 404 or a 500, gets one attempt.
+
+### What counts as a backup folder
+
+The commit takes everything in the backup folder, so a run first checks that it is one. It is if:
+
+- there is nothing in it but a `.git` and empty folders, as before a first run; or
+- one of its direct subfolders has claude-client's records (`.claude-pull-manifest.json` or
+  `.claude-pull-orgs.json`), as every account's folder does. Subfolders called `docs`, `files`, `conversations` or `memory` don't
+  count, so that a folder inside a backup isn't taken for one.
+
+Otherwise nothing is pulled, written or committed, and the run fails saying that the folder has
+other things in it and no earlier backup. The log has its path. A run with `--no-commit` is
+refused too; one with `--out` isn't, because it never commits.
+
+A real backup is only refused if the records of every account were deleted by hand. Git has them:
+
+```bash
+git -C "${CLAUDE_BACKUP_DIR:?}" checkout -- '*/.claude-pull*'
+```
+
+A run that is killed can leave a half written file behind (`.claude-pull.part` or
+`.claude-pull-manifest.json.tmp`). The next run that may commit deletes them before it pulls, so
+they don't get into the history, and logs how many. A run with `--no-commit` or `--out` leaves
+them.
 
 ### Skipped organizations
 
@@ -329,6 +358,17 @@ repo's own checkout. What the history says about each night:
 | Everything was pulled, but the mirror push failed | `backup <date>`: this history is complete, only the second copy isn't |
 | Failed, but something changed on disk | `backup <date> (partial: N failure(s))` |
 | Failed, and nothing changed (expired token, no network) | None: the log says no snapshot was made |
+
+**How git is set up on the machine doesn't decide what the history holds.** The backup's git
+ignores the machine's global and system settings and ignore files: a global ignore of `build/`
+can't leave a project called "Build" out, line endings are stored as they are on disk, commits
+aren't signed and global hooks don't run. (A git older than 2.32 still reads the global file, but
+ignores its signing, ignore file and attributes file settings.) The backup folder's own
+`.git/config`, hooks and `info/exclude` still apply, apart from those three settings, and so do
+`.gitignore` and `.gitattributes` files inside it. Two things still come from the machine:
+
+- who the commits are by (`user.*`, `author.*`, `committer.*`, also through `includeIf`);
+- everything the push to the mirror uses, like `safe.directory` or credentials.
 
 **If the commit fails, the night fails**, even if everything was pulled: with pruning on, the
 history is what makes a deletion recoverable. The files stay on disk and the next commit includes

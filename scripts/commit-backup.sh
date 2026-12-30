@@ -15,6 +15,10 @@
 #   3      The commit failed. The files are on disk, uncommitted.
 #   4      The push to the mirror was tried and failed. The commit is fine.
 #   5      Both failed.
+#
+# The history must hold what is in the folder, whatever git is set to on this machine, so git's
+# global and system settings and ignore files don't apply here. Two things still use them: who the
+# commit is by, and the push to the mirror, which may need `safe.directory` or credentials.
 set -uo pipefail
 
 NOTE=""
@@ -48,10 +52,43 @@ COMMIT_FAILED=3
 PUSH_FAILED=4
 BOTH_FAILED=5
 
+# Git as if this machine had no settings of its own: an ignore file of the user's could leave
+# files out of the history, line ending and filter settings could change them, and signing or a
+# global hook could stop the commit. A git older than 2.32 doesn't know GIT_CONFIG_GLOBAL and
+# still reads the global file. There the `-c` options override three settings of it, and nothing
+# else: the ignore file, the attributes file and commit signing. A global `core.hooksPath` or
+# `core.autocrlf` still applies.
+isolated_git() {
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 \
+        git -c core.excludesFile=/dev/null -c core.attributesFile=/dev/null \
+        -c commit.gpgSign=false "$@"
+}
+
 # Only ever the backup's own repo. Left to find it, git would look in the parent folders if
 # this one is missing or damaged, and could commit and push the repo the backup is inside of.
 backup_git() {
-    git -C "$BACKUP_DIR" --git-dir=.git --work-tree=. "$@"
+    isolated_git -C "$BACKUP_DIR" --git-dir=.git --work-tree=. "$@"
+}
+
+# A setting of this machine, as the backup's repo sees it, so that an `includeIf` applies.
+machine_config() {
+    git -C "$BACKUP_DIR" --git-dir=.git config "$@"
+}
+
+# Sets `identity` to the options that give the commit the author it would have had with all of
+# the machine's settings. Without any, git fails or guesses, as it did before.
+read_identity() {
+    local key value
+    identity=()
+    for key in user.name user.email author.name author.email committer.name committer.email; do
+        if value="$(machine_config --get "$key")"; then
+            identity+=(-c "$key=$value")
+        fi
+    done
+    # This one forbids the guess.
+    if value="$(machine_config --type=bool --get user.useConfigOnly)"; then
+        identity+=(-c "user.useConfigOnly=$value")
+    fi
 }
 
 no_snapshot() {
@@ -65,18 +102,21 @@ commit_backup() {
     message="backup $(date +%Y-%m-%dT%H:%M:%S%z)"
     if [ ! -d "$BACKUP_DIR/.git" ]; then
         mkdir -p "$BACKUP_DIR" || return 1
-        git -C "$BACKUP_DIR" init -q || return 1
+        isolated_git -C "$BACKUP_DIR" -c init.defaultBranch=main init -q || return 1
     fi
     backup_git add -A || return 1
+    read_identity
+    # An empty array is "unbound" to `set -u` in an old bash, hence the `+`.
+    local commit=(backup_git ${identity[@]+"${identity[@]}"} commit)
 
     if [ -z "$NOTE" ]; then
-        backup_git commit --allow-empty -m "$message"
+        "${commit[@]}" --allow-empty -m "$message"
         return
     fi
     backup_git diff --cached --quiet
     case $? in
         0) no_snapshot ;;
-        1) backup_git commit -m "$message (partial: $NOTE)" ;;
+        1) "${commit[@]}" -m "$message (partial: $NOTE)" ;;
         *) return 1 ;;
     esac
 }
