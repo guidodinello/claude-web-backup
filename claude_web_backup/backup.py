@@ -114,9 +114,10 @@ _MEMORY_DIR = "memory"
 # claude-client saves conversation images under `attachments/` in a conversations dir.
 _ATTACHMENTS_DIR = "attachments"
 
-# The client's records of what it pulled: .claude-pull-manifest.json and .claude-pull-orgs.json.
-# Every account's folder has one.
-_CLIENT_RECORDS = ".claude-pull*"
+# The client's records of what it pulled. Every account's folder has one of them.
+_CLIENT_RECORDS = (".claude-pull-manifest.json", ".claude-pull-orgs.json")
+# What claude-client writes to before renaming it into place. A killed run leaves it behind.
+_LEFTOVERS = frozenset({".claude-pull.part", ".claude-pull-manifest.json.tmp"})
 # Folders inside an account's folder that can have a record too. One of them in the backup folder
 # means that CLAUDE_BACKUP_DIR points inside a backup, not at it.
 _INNER_DIRS = frozenset({"docs", "files", _CONVERSATIONS_DIR, _MEMORY_DIR})
@@ -495,10 +496,13 @@ def _failures_of_run(out_dir: str | Path | None, *, prune: bool, commit: Commit)
         logger.error("Can't use the backup folder: %s", exc)
         return [f"can't use the backup folder: {exc.strerror}"]
     try:
-        # Before anything is written: the pull's own records would make the next run accept it.
-        if not one_off and not _is_backup_folder(out_dir):
-            logger.error("%s: %s", out_dir, _NOT_A_BACKUP)
-            return [_NOT_A_BACKUP]
+        if not one_off:
+            # Before anything is written: the pull's own records would make the next run
+            # accept the folder.
+            if not _is_backup_folder(out_dir):
+                logger.error("%s: %s", out_dir, _NOT_A_BACKUP)
+                return [_NOT_A_BACKUP]
+            _delete_leftovers(out_dir)
         return _pull_and_commit(accounts, out_dir, prune=prune, commit=commit)
     finally:
         os.close(lock)
@@ -529,16 +533,50 @@ def _is_backup_folder(out_dir: Path) -> bool:
     in a history, and maybe on the mirror. A `.git` proves nothing: it could be any repo.
     """
     if any(
-        folder.name not in _INNER_DIRS and any(folder.glob(_CLIENT_RECORDS))
+        (folder / record).is_file()
         for folder in out_dir.iterdir()
+        if folder.name not in _INNER_DIRS
+        for record in _CLIENT_RECORDS
     ):
         return True
-    return all(_has_no_files(path) for path in out_dir.iterdir() if path.name != ".git")
+    return all(_holds_nothing(path) for path in out_dir.iterdir() if path.name != ".git")
 
 
-def _has_no_files(path: Path) -> bool:
-    """True for a folder with nothing but folders in it. A link counts as a file."""
-    return path.is_dir() and not path.is_symlink() and all(map(_has_no_files, path.iterdir()))
+def _holds_nothing(path: Path) -> bool:
+    """True for a leftover, or a folder with only folders and leftovers in it."""
+    if path.is_symlink():
+        return False
+    if path.is_dir():
+        return all(map(_holds_nothing, path.iterdir()))
+    return _is_leftover(path)
+
+
+def _is_leftover(path: Path) -> bool:
+    return path.name in _LEFTOVERS and path.is_file() and not path.is_symlink()
+
+
+def _delete_leftovers(out_dir: Path) -> None:
+    """Delete what a killed run left half written, so that it isn't committed.
+
+    Only a run that holds the lock writes here, so none of it is in use. Deleting also takes
+    out of the history one that was committed before.
+    """
+    deleted = 0
+    for folder, subfolders, names in os.walk(out_dir):  # it doesn't follow links
+        if ".git" in subfolders:
+            subfolders.remove(".git")
+        for path in (Path(folder, name) for name in _LEFTOVERS.intersection(names)):
+            if not _is_leftover(path):
+                continue
+            try:
+                path.unlink()
+            except OSError as exc:
+                logger.warning("Could not delete a half written file: %s", exc.strerror)
+            else:
+                deleted += 1
+    if deleted:
+        # Not where: a folder's name is a project's.
+        logger.info("Deleted %d file(s) that an earlier run left half written.", deleted)
 
 
 def _pull_and_commit(

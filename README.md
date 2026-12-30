@@ -187,8 +187,8 @@ an account's retried projects, only the first waits like that; the others are tr
 The commit takes everything in the backup folder, so a run first checks that it is one. It is if:
 
 - there is nothing in it but a `.git` and empty folders, as before a first run; or
-- one of its direct subfolders has claude-client's records (`.claude-pull*` files), as every
-  account's folder does. Subfolders called `docs`, `files`, `conversations` or `memory` don't
+- one of its direct subfolders has claude-client's records (`.claude-pull-manifest.json` or
+  `.claude-pull-orgs.json`), as every account's folder does. Subfolders called `docs`, `files`, `conversations` or `memory` don't
   count, so that a folder inside a backup isn't taken for one.
 
 Otherwise nothing is pulled, written or committed, and the run fails saying that the folder has
@@ -200,6 +200,10 @@ A real backup is only refused if the records of every account were deleted by ha
 ```bash
 git -C "${CLAUDE_BACKUP_DIR:?}" checkout -- '*/.claude-pull*'
 ```
+
+A run that is killed can leave a half written file behind (`.claude-pull.part` or
+`.claude-pull-manifest.json.tmp`). The next run that may commit deletes them before it pulls, so
+they don't get into the history, and logs how many. A run with `--out` leaves them.
 
 ### Skipped organizations
 

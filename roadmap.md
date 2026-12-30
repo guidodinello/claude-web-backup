@@ -98,3 +98,8 @@
   `26d28b4`. Before, one failed project made the run pull the whole account again and merge the
   two results, and the second pull could fail a project that had been fine. `client.scoped(org)
   .projects.pull` now pulls just that one, so the merge rules are gone.
+- [x] **Three gaps in the backup commit** — done 2026-12-30. The machine's global git ignore
+  file could keep backed-up files out of the history, so the backup's git now ignores the
+  machine's settings (not for the commit's author, nor for the mirror push). A wrong
+  `CLAUDE_BACKUP_DIR` was committed whole, so a folder must now be new or have the client's
+  records of an account. A killed run's half written files are deleted before they're committed.

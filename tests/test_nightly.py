@@ -891,3 +891,68 @@ def test_an_earlier_backup_is_recognised_without_its_history(
     assert new_unit_night() == 0
 
     assert {CHAT_MD, "my-notes.txt"} <= committed(out)
+
+
+# ---------------------------------------------------------------- leftovers of a killed run
+
+
+def test_what_a_killed_run_left_half_written_is_not_in_the_next_snapshot(
+    new_unit_night, out, tmp_path, caplog
+):
+    new_unit_night()
+    old = out / "personal/project/docs/.claude-pull.part"
+    old.write_text("half a doc")
+    git(out, "add", "-A")
+    git(out, "commit", "--quiet", "-m", "from before leftovers were deleted")
+    new = [
+        out / "personal/.claude-pull-manifest.json.tmp",
+        out / "personal/conversations/.claude-pull.part",
+    ]
+    for leftover in new:
+        leftover.write_text("half")
+    # None of these is a leftover: a link, what is behind one, and git's own files.
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / ".claude-pull.part").write_text("not ours")
+    (out / "personal/linked").symlink_to(elsewhere)
+    (out / "personal/.claude-pull.part").symlink_to(elsewhere / ".claude-pull.part")
+    (out / ".git/.claude-pull.part").write_text("git's")
+    caplog.set_level(logging.INFO, logger="claude_web_backup.backup")
+
+    assert new_unit_night() == 0
+
+    assert not any(path.exists() for path in [old, *new])
+    assert {name for name in committed(out) if name.endswith((".part", ".tmp"))} == {
+        "personal/.claude-pull.part"  # the link itself
+    }
+    assert (elsewhere / ".claude-pull.part").read_text() == "not ours"
+    assert (out / ".git/.claude-pull.part").exists()
+    [line] = [r.getMessage() for r in caplog.records if "half written" in r.getMessage()]
+    assert "3 file(s)" in line
+    assert "personal" not in line
+
+
+def test_a_one_off_copy_deletes_nothing(server, wrong_folder, monkeypatch):
+    (wrong_folder / ".claude-pull.part").write_text("someone's")
+
+    _claude_backup(monkeypatch, "--out", str(wrong_folder))
+
+    assert (wrong_folder / ".claude-pull.part").exists()
+
+
+def test_a_first_run_killed_at_its_first_file_does_not_block_the_next(new_unit_night, out):
+    (out / "personal").mkdir(parents=True)
+    (out / "personal/.claude-pull.part").write_text("half a record")
+
+    assert new_unit_night() == 0
+
+    assert CHAT_MD in committed(out)
+
+
+def test_a_half_written_file_is_not_taken_for_a_record(server, out, monkeypatch, tmp_path):
+    """Or a project's folder would make the folder above it look like a backup."""
+    _claude_backup(monkeypatch, "--out", str(out))
+    (out / "personal/project/.claude-pull.part").write_text("half a project.md")
+    monkeypatch.setenv("CLAUDE_BACKUP_DIR", str(out / "personal"))
+
+    assert _claude_backup(monkeypatch) == FAILED_AND_NOTIFIED
