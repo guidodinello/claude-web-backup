@@ -684,3 +684,89 @@ def test_an_organization_that_only_the_projects_remember_is_still_reported(
             "1 failure(s):",
             f"personal: organization {ORG_2}: listing gone (no chat)",
         ]
+
+
+# ----------------------------------------------------------------------- retrying a project
+
+# What fails a project -> the URL that does: the pull stops halfway, or only its project.md is
+# missed.
+FAILS_A_PROJECT = {"docs listing": "/projects/{}/docs", "memory": "?project_uuid={}&"}
+
+
+def _at_the_retry_wait(monkeypatch, server, change) -> list[int]:
+    """Calls `change` when the run waits to retry. Returns how much had been asked by then."""
+    asked: list[int] = []
+
+    def sleep(seconds: float) -> None:
+        if seconds == backup._PROJECT_RETRY_BACKOFF_SECONDS:
+            asked.append(len(server.requested))
+            change()
+
+    monkeypatch.setattr(backup.time, "sleep", sleep)
+    return asked
+
+
+def _tree(root: Path) -> dict[str, bytes]:
+    """Every file of a backup folder, manifests included."""
+    return {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file() and ".git" not in path.relative_to(root).parts
+    }
+
+
+@pytest.mark.parametrize("prune", ["", "1"], ids=["keeping", "pruning"])
+@pytest.mark.parametrize("project", [P, "p2"], ids=["org-1", "org-2"])
+@pytest.mark.parametrize("what", FAILS_A_PROJECT)
+def test_a_retried_project_ends_like_a_clean_pull_and_nothing_else_is_asked_again(
+    night, server, second_org, out, tmp_path, monkeypatch, notified, what, project, prune
+):
+    monkeypatch.setenv("CLAUDE_BACKUP_PRUNE", prune)
+    clean = tmp_path / "clean"
+    server.add_doc(project, "doc-gone", "gone.md", content="deleted on the web later")
+    night()
+    _claude_backup(monkeypatch, "--out", str(clean))
+    server.docs[project].pop()
+    _claude_backup(monkeypatch, "--out", str(clean))
+    server.faults[FAILS_A_PROJECT[what].format(project)] = status(500)
+    waited = _at_the_retry_wait(monkeypatch, server, server.faults.clear)
+
+    assert night() == 0
+
+    assert _tree(out) == _tree(clean)
+    after = server.requested[waited[0] :]
+    standalone = next(i for i, url in enumerate(after) if "/chat_conversations?" in url)
+    retry = after[:standalone]
+    assert retry
+    assert all(project in url for url in retry), retry
+    assert notified() == []
+
+
+def test_the_retry_cannot_break_a_project_that_was_fine(
+    night, server, second_org, monkeypatch, notified
+):
+    def fail_the_other_one() -> None:
+        server.faults.clear()
+        server.faults["/projects/p2"] = status(500)
+
+    server.faults[f"/projects/{P}/docs"] = status(500)
+    _at_the_retry_wait(monkeypatch, server, fail_the_other_one)
+
+    assert night() == 0
+
+    assert notified() == []
+
+
+def test_a_project_that_fails_twice_is_one_line_and_a_partial_commit(
+    night, server, second_org, out, notified
+):
+    server.faults[f"/projects/{P}/docs"] = status(500)
+
+    assert night() == FAILED_AND_NOTIFIED
+
+    _assert_history(out, _partial(1))
+    assert "personal/second/project.md" in committed(out)
+    assert notified()[0].splitlines() == [
+        "1 failure(s):",
+        f"personal/project: project Project [{P}]: http (500)",
+    ]

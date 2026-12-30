@@ -96,7 +96,7 @@ wheels = [
 [[package]]
 name = "claude-client"
 version = "0.1.0"
-source = { git = "https://github.com/guidodinello/claude-client?branch=main#754b375a462ed7dbf4a0e7cbe136482531916323" }
+source = { git = "https://github.com/guidodinello/claude-client?branch=main#26d28b40cfea37d87a91a219dd4d1e9b1053cdaf" }
 dependencies = [
     { name = "curl-cffi" },
     { name = "logger" },

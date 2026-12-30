@@ -6,19 +6,22 @@ output layout, and per-project failure isolation are claude-client's own test co
 duplicated here. `test_nightly.py` runs the real client over a fake claude.ai.
 """
 
+import errno
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 from claude_client import (
     AccountPullResult,
     AuthError,
     FailureCause,
+    ForbiddenError,
     ItemKind,
     NotSaved,
     ProjectPullResult,
+    ProjectSyncResult,
     PullReport,
     Unrendered,
     UnrenderedPart,
@@ -88,8 +91,8 @@ def test_load_accounts_ignores_unrelated_env_vars(monkeypatch):
 #
 # backup_account turns the client's reports into one BackupReport: every item in a
 # `not_saved` list is one failure (an organization only once, however many pulls list it), and a
-# failed project triggers one retry pass of the whole account pull before being reported as
-# final. The pull itself is claude-client's job.
+# failed project is pulled once more, on its own, before being reported as final. The pull
+# itself is claude-client's job.
 
 
 def _failed(
@@ -102,6 +105,7 @@ def _project(
     name: str,
     *not_saved: NotSaved,
     uuid: str | None = None,
+    org_id: str = "org-1",
     folder: str | None = None,
     error: Exception | None = None,
     project_md_error: Exception | None = None,
@@ -119,6 +123,7 @@ def _project(
         error=error or project_md_error,
         uuid=uuid,
         name=name,
+        org_id=org_id,
         path=Path("/synthetic") / (folder or slugify(name)),
     )
     result.docs.update(docs or {})
@@ -132,6 +137,14 @@ def _project(
         sections.get(item.kind, result.conversations).fail(item)
     result.conversations.unrendered.extend(unrendered)
     return result
+
+
+def _repulled(name: str, *not_saved: NotSaved, **kwargs) -> ProjectSyncResult:
+    """The same project, as `pull` returns it on its own."""
+    result = _project(name, *not_saved, **kwargs)
+    return ProjectSyncResult(
+        result.path, result.docs, result.conversations, result.files, result.project
+    )
 
 
 def _pulled(
@@ -159,15 +172,22 @@ def _pull_report(statuses: dict[str, str] | None = None, *not_saved: NotSaved) -
 
 def _mock_client(
     *passes: AccountPullResult | Exception,
+    retries: tuple[ProjectSyncResult | Exception, ...] = (),
     standalone: PullReport | None = None,
     memory: PullReport | None = None,
 ) -> MagicMock:
-    """`passes` is what each pull_all call does, in order; one more call than that fails."""
+    """`passes` is what each pull_all call does, in order, and `retries` each pull of one
+    project; one more call than that fails."""
     client = MagicMock()
     client.projects.pull_all.side_effect = passes or [_pulled()]
+    client.scoped.return_value.projects.pull.side_effect = retries
     client.conversations.pull_standalone.return_value = standalone or PullReport()
     client.memory.pull.return_value = memory or PullReport()
     return client
+
+
+def _retries(client: MagicMock) -> MagicMock:
+    return client.scoped.return_value.projects.pull
 
 
 @pytest.fixture
@@ -187,8 +207,8 @@ def back_up(tmp_path):
 BOOM = RequestException("boom")
 CHAT = _failed(ItemKind.CONVERSATION, "chat-1", "plans-chat-1.md")
 CHAT_FAILURE = "personal/a: conversation plans-chat-1.md [chat-1]: http (500)"
-DOC = _failed(ItemKind.DOC, "doc-1", "notes.md")
-DOC_FAILURE = "personal/a: doc notes.md [doc-1]: http (500)"
+A_FAILED = "personal/a: project A [uuid-a]: network (RequestException)"
+B_FAILED = "personal/b: project B [uuid-b]: network (RequestException)"
 
 
 def test_backup_account_maps_successful_projects_to_report(back_up, tmp_path):
@@ -214,166 +234,149 @@ def test_an_item_not_saved_is_one_failure_and_does_not_retry_the_account(back_up
 
 
 def test_a_project_still_failing_after_the_retry_is_reported_once(back_up):
-    client = _mock_client(
-        _pulled(_project("A", error=BOOM), _project("B")),
-        _pulled(_project("A", error=BOOM), _project("B")),
-    )
+    client = _mock_client(_pulled(_project("A", error=BOOM), _project("B")), retries=(BOOM,) * 4)
 
     report = back_up(client)
 
-    assert report.failures == ["personal/a: project A [uuid-a]: network (RequestException)"]
+    assert report.failures == [A_FAILED]
     assert report.backed_up == ["personal/b"]
-    assert client.projects.pull_all.call_count == 2
+    assert _retries(client).call_count == 4
 
 
-def test_a_project_that_recovers_on_the_retry_is_not_a_failure(back_up):
+def test_only_the_failed_projects_are_pulled_again_each_with_its_organization(back_up):
     client = _mock_client(
-        _pulled(_project("A", error=BOOM), _project("B", CHAT)),
-        _pulled(_project("A"), _project("B")),
+        _pulled(
+            _project("A", CHAT, error=BOOM),
+            _project("B"),
+            _project("C", org_id="org-2", error=BOOM),
+        ),
+        retries=(_repulled("A"), _repulled("C")),
     )
 
-    report = back_up(client)
+    report = back_up(client, prune=True)
 
     assert report.ok
-    assert report.backed_up == ["personal/a", "personal/b"]
+    assert report.backed_up == ["personal/a", "personal/b", "personal/c"]
+    client.projects.pull_all.assert_called_once()
+    assert client.scoped.call_args_list == [call("org-1"), call("org-2")]
+    assert _retries(client).call_args_list == [
+        call("uuid-a", Path("/synthetic/a"), prune=True),
+        call("uuid-c", Path("/synthetic/c"), prune=True),
+    ]
 
 
-def test_a_project_that_fails_only_on_the_retry_is_a_failure(back_up):
-    client = _mock_client(
-        _pulled(_project("A", error=BOOM), _project("B")),
-        _pulled(_project("A"), _project("B", error=BOOM)),
-    )
+def test_an_item_that_fails_on_the_retry_is_a_failure(back_up):
+    client = _mock_client(_pulled(_project("A", error=BOOM)), retries=(_repulled("A", CHAT),))
 
     report = back_up(client)
 
-    assert report.failures == ["personal/b: project B [uuid-b]: network (RequestException)"]
+    assert report.failures == [CHAT_FAILURE]
     assert report.backed_up == ["personal/a"]
 
 
-def test_an_item_that_fails_only_on_the_retry_is_a_failure(back_up):
+def test_a_retry_that_misses_project_md_again_is_a_failure(back_up):
     client = _mock_client(
-        _pulled(_project("A"), _project("B", error=BOOM)),
-        _pulled(_project("A", CHAT), _project("B")),
+        _pulled(_project("A", project_md_error=BOOM)),
+        retries=(_repulled("A", project_md_error=BOOM),),
     )
 
-    assert back_up(client).failures == [CHAT_FAILURE]
+    report = back_up(client)
+
+    assert report.failures == [
+        "personal/a: project project.md [uuid-a]: network (RequestException)"
+    ]
+    assert report.backed_up == []
 
 
 def test_a_failed_project_is_not_hidden_by_a_namesake(back_up):
     """In the result's dict only the last one of the two shows."""
     broken = _project("Same", uuid="u1", folder="same-u1", error=BOOM)
     fine = _project("Same", uuid="u2", folder="same-u2")
-    client = _mock_client(_pulled(broken, fine), _pulled(broken, fine))
+    client = _mock_client(_pulled(broken, fine), retries=(BOOM,) * 4)
 
     report = back_up(client)
 
-    assert client.projects.pull_all.call_count == 2
     assert report.failures == ["personal/same-u1: project Same [u1]: network (RequestException)"]
     assert report.backed_up == ["personal/same-u2"]
 
 
-def test_a_project_missing_from_the_retry_keeps_its_failure(back_up):
+def test_a_token_that_dies_in_a_retry_stops_the_account_and_keeps_what_was_retried(back_up):
     client = _mock_client(
-        _pulled(_project("A", CHAT), _project("B", error=BOOM)), _pulled(_project("B"))
+        _pulled(_project("A", error=BOOM), _project("B", error=BOOM)),
+        retries=(_repulled("A", CHAT), AuthError("token expired")),
     )
 
-    assert back_up(client).failures == [CHAT_FAILURE]
+    report = back_up(client)
+
+    assert report.failures == ["personal: token expired", CHAT_FAILURE, B_FAILED]
+    assert report.backed_up == ["personal/a"]
+    client.conversations.pull_standalone.assert_not_called()
 
 
-def test_a_retry_that_stops_halfway_keeps_what_the_first_pass_could_not_save(back_up):
-    """It never reached the chat, so its silence about it isn't good news."""
+def test_a_full_disk_in_a_retry_stops_the_account(back_up):
     client = _mock_client(
-        _pulled(_project("A", CHAT, project_md_error=BOOM)),
-        _pulled(_project("A", error=BOOM)),
-    )
-
-    assert sorted(back_up(client).failures) == [
-        CHAT_FAILURE,
-        "personal/a: project A [uuid-a]: network (RequestException)",
-        "personal/a: project project.md [uuid-a]: network (RequestException)",
-    ]
-
-
-def test_a_retry_that_stops_halfway_clears_what_it_did_save(back_up):
-    client = _mock_client(
-        _pulled(_project("A", DOC, error=BOOM)),
-        _pulled(_project("A", error=BOOM, docs={"notes.md": "created"})),
-    )
-
-    assert back_up(client).failures == [
-        "personal/a: project A [uuid-a]: network (RequestException)"
-    ]
-
-
-def test_an_item_failing_in_both_passes_for_different_reasons_is_one_failure(back_up):
-    timeout = _failed(ItemKind.DOC, "doc-1", "notes.md", FailureCause.NETWORK, "Timeout")
-    client = _mock_client(
-        _pulled(_project("A", timeout, error=BOOM)), _pulled(_project("A", DOC, error=BOOM))
-    )
-
-    failures = back_up(client).failures
-
-    assert len(failures) == 2
-    assert DOC_FAILURE in failures
-
-
-def test_a_retry_that_only_missed_project_md_replaces_the_first_pass(back_up):
-    client = _mock_client(
-        _pulled(_project("A", CHAT, error=BOOM)), _pulled(_project("A", project_md_error=BOOM))
-    )
-
-    assert back_up(client).failures == [
-        "personal/a: project project.md [uuid-a]: network (RequestException)"
-    ]
-
-
-def test_a_retry_that_raises_reports_the_first_pass_too(back_up):
-    client = _mock_client(
-        _pulled(_project("A", CHAT), _project("B", error=BOOM)), AuthError("token expired")
+        _pulled(_project("A", error=BOOM), _project("B", error=BOOM)),
+        retries=(OSError(errno.ENOSPC, "No space left on device"),),
     )
 
     report = back_up(client)
 
     assert report.failures == [
-        "personal: token expired",
-        CHAT_FAILURE,
-        "personal/b: project B [uuid-b]: network (RequestException)",
+        "personal: [Errno 28] No space left on device",
+        A_FAILED,
+        B_FAILED,
     ]
     client.conversations.pull_standalone.assert_not_called()
 
 
-def test_the_retry_pass_waits_for_the_network_like_the_first(back_up):
+def test_a_refused_project_does_not_stop_the_other_retries(back_up):
     client = _mock_client(
-        _pulled(_project("A", error=BOOM)), DNSError("no such host"), _pulled(_project("A"))
+        _pulled(_project("A", error=BOOM), _project("B", error=BOOM)),
+        retries=(ForbiddenError("no"), _repulled("B")),
     )
 
     report = back_up(client)
 
-    assert report.ok
-    assert client.projects.pull_all.call_count == 3
+    assert report.failures == [A_FAILED]
+    assert report.backed_up == ["personal/b"]
+    client.conversations.pull_standalone.assert_called_once()
+
+
+def test_only_the_first_retried_project_waits_for_the_network(back_up):
+    dns = DNSError("no such host")
+    client = _mock_client(
+        _pulled(_project("A", error=BOOM), _project("B", error=BOOM)),
+        retries=(dns, _repulled("A"), dns),
+    )
+
+    report = back_up(client)
+
+    assert report.failures == [B_FAILED]
+    assert _retries(client).call_count == 3
     client.conversations.pull_standalone.assert_called_once()
 
 
 def test_the_retry_log_says_the_reason_and_never_the_message(back_up, caplog):
     secret = RequestException("https://claude.ai/marker")
-    client = _mock_client(_pulled(_project("A", error=secret)), _pulled(_project("A")))
+    client = _mock_client(
+        _pulled(_project("A", error=secret), _project("B", error=secret)),
+        retries=(secret, _repulled("A"), ValueError("marker")),
+    )
 
     back_up(client)
 
     assert "a (network (RequestException))" in caplog.text
+    assert "Retry of b failed: malformed (ValueError)" in caplog.text
     assert "marker" not in caplog.text
 
 
-def test_unrendered_and_deleted_of_both_passes_are_kept_without_repeats(back_up):
-    """Only the pass that renders a chat or deletes a folder lists it; a project file is
-    listed by both."""
+def test_what_is_unrendered_in_either_pull_is_kept_without_repeats(back_up):
+    """Only the pull that renders a chat lists it; a project file is listed by both."""
     chat = Unrendered("chat-1", "plans-chat-1.md", UnrenderedPart.BLOCK, "widget", 1)
     sheet = Unrendered("file-1", "numbers.xlsx", UnrenderedPart.PROJECT_FILE, "blob", 1)
     client = _mock_client(
-        _pulled(
-            _project("A", unrendered=(chat, sheet)), _project("B", error=BOOM), deleted=("gone",)
-        ),
-        _pulled(_project("A", unrendered=(sheet,)), _project("B")),
+        _pulled(_project("A", unrendered=(chat, sheet), error=BOOM), deleted=("gone",)),
+        retries=(_repulled("A", unrendered=(sheet,)),),
     )
 
     report = back_up(client, prune=True)
@@ -490,7 +493,6 @@ ORG_FAILURE = "personal: organization org-2: listing gone (no chat)"
 def test_an_organization_that_every_pull_missed_is_one_failure(back_up):
     gone = _no_chat("org-2")
     client = _mock_client(
-        _pulled(_project("A", error=BOOM), orgs=(gone,)),
         _pulled(_project("A"), orgs=(gone,)),
         standalone=_pull_report({}, gone),
         memory=_pull_report({}, gone),

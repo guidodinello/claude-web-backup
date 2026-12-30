@@ -17,8 +17,8 @@ orchestration, config, and scheduling on top of it.
   accumulate-only. Pass `--prune` (see below) to also delete local files/directories removed
   on the web; the SDK does the deleting, tracked via a `.claude-pull-manifest.json` sidecar
   it writes alongside each pulled directory. All the multi-org scoping is handled inside the
-  SDK; this project just calls it once per account (twice if a project failed) and reads what
-  it returns.
+  SDK; this project calls it once per account, then `ClaudeClient.projects.pull` once for each
+  project that failed, and reads what they return.
 - `ClaudeClient.conversations.pull_standalone(out_dir, prune=...)` — pulls every
   conversation that doesn't belong to any project, account-wide across every chat-capable
   org, into one flat `conversations/` directory per account. Same incremental/prune
@@ -158,9 +158,10 @@ that fails permanently fails every nightly run until it succeeds or is gone from
 failed image doesn't cost its conversation, which is written with an
 `[Image not downloaded: …]` placeholder.
 
-If a whole project failed, or its `project.md`, the account pull is repeated once, 10 seconds
-later, and the second result counts. A single failed chat or doc doesn't trigger that: it waits
-for the next run.
+If a whole project failed, or its `project.md`, that project is pulled once more on its own,
+10 seconds later. Nothing else is asked for again. The second result counts, unless that pull
+stops with an error: then the first one stands. A single failed chat or doc doesn't trigger any
+of this: it waits for the next run.
 
 An answer from claude.ai without its main field, like a listing that isn't a list or a chat
 without its messages, is a failure too, not an empty result: the old copy stays.
@@ -178,7 +179,8 @@ A transient network error (DNS not resolving, connection refused, timeout — e.
 nightly timer firing right as the machine wakes up, before Wi-Fi has actually come up) is
 retried with exponential backoff (4 attempts, starting at 5s) before being counted as a
 failure, when it would stop the whole account. One that only costs an item isn't retried until
-the next run. Neither is an expired/invalid session token: no amount of waiting fixes that.
+the next run. Neither is an expired/invalid session token: no amount of waiting fixes that. Of
+an account's retried projects, only the first waits like that; the others are tried once.
 
 ### Skipped organizations
 
