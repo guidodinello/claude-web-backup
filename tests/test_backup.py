@@ -6,7 +6,6 @@ output layout, and per-project failure isolation are claude-client's own test co
 duplicated here. `test_nightly.py` runs the real client over a fake claude.ai.
 """
 
-import json
 import subprocess
 import sys
 from pathlib import Path
@@ -33,7 +32,6 @@ from claude_web_backup.backup import (
     Commit,
     _env_flag,
     _notify,
-    _reconcile_account,
     backup_account,
     load_accounts,
     main,
@@ -42,15 +40,6 @@ from claude_web_backup.backup import (
 
 TOKEN = "sk-ant-sid01-test"
 FAILED_AND_NOTIFIED = 80
-
-
-def _write_manifest(directory, filenames: list[str]) -> None:
-    """Write a minimal claude-client-style manifest naming these filenames."""
-    directory.mkdir(parents=True, exist_ok=True)
-    payload = {
-        f"uuid-{i}": {"filename": name, "updated_at": ""} for i, name in enumerate(filenames)
-    }
-    (directory / ".claude-pull-manifest.json").write_text(json.dumps(payload), encoding="utf-8")
 
 
 # ---------------------------------------------------------------------- slugify
@@ -484,24 +473,6 @@ def test_an_error_in_a_later_call_does_not_hide_earlier_failures(back_up):
     ]
 
 
-def test_reconcile_never_removes_the_memory_dir(tmp_path):
-    """memory/ is not a project, so it's absent from the project manifest, but the sweep
-    must leave it (and everything claude-client mirrored into it) alone."""
-    account_dir = tmp_path / "personal"
-    (account_dir / "project-a").mkdir(parents=True)
-    (account_dir / ".claude-pull-manifest.json").write_text(
-        json.dumps({"uuid-a": {"filename": "project-a", "updated_at": "x"}})
-    )
-    memory_file = account_dir / "memory" / "org-1" / "profile.md"
-    memory_file.parent.mkdir(parents=True)
-    memory_file.write_text("---\nname: Profile\n---\n")
-
-    removed = _reconcile_account(account_dir, tmp_path)
-
-    assert removed == []
-    assert memory_file.read_text() == "---\nname: Profile\n---\n"
-
-
 # ---------------------------------------------------------------------- run_backup
 #
 # The process-level contract: exit non-zero if any account or project failed —
@@ -584,7 +555,6 @@ def test_a_long_list_of_failures_is_cut_in_the_notification_but_not_in_the_log(
         (["--commit"], Commit.ALWAYS),
         (["--no-commit"], Commit.NEVER),
         (["--out", "elsewhere"], Commit.NEVER),
-        (["--reconcile"], Commit.NEVER),
     ],
 )
 @patch("claude_web_backup.backup.init_logging")
@@ -602,7 +572,7 @@ def test_when_a_run_commits_what_it_saved(
     assert mock_run_backup.call_args.kwargs["commit"] is commit
 
 
-@pytest.mark.parametrize("other", [["--no-commit"], ["--out", "elsewhere"], ["--reconcile"]])
+@pytest.mark.parametrize("other", [["--no-commit"], ["--out", "elsewhere"]])
 @patch("claude_web_backup.backup.init_logging")
 @patch("claude_web_backup.backup.run_backup")
 def test_commit_is_refused_with_an_option_that_never_commits(
@@ -614,6 +584,21 @@ def test_commit_is_refused_with_an_option_that_never_commits(
         main()
 
     assert exit_info.value.code == 2
+    mock_run_backup.assert_not_called()
+
+
+@patch("claude_web_backup.backup.init_logging")
+@patch("claude_web_backup.backup.run_backup")
+def test_the_removed_reconcile_flag_is_an_error(
+    mock_run_backup, _mock_logging, monkeypatch, capsys
+):
+    monkeypatch.setattr(sys, "argv", ["claude-backup", "--reconcile"])
+
+    with pytest.raises(SystemExit) as exit_info:
+        main()
+
+    assert exit_info.value.code == 2
+    assert "unrecognized arguments: --reconcile" in capsys.readouterr().err
     mock_run_backup.assert_not_called()
 
 
@@ -666,326 +651,3 @@ def test_env_flag_parses_truthy_values(monkeypatch, value, expected):
 def test_env_flag_defaults_false_when_unset(monkeypatch):
     monkeypatch.delenv("CLAUDE_BACKUP_PRUNE", raising=False)
     assert _env_flag("CLAUDE_BACKUP_PRUNE") is False
-
-
-@patch("claude_web_backup.backup._reconcile_account")
-@patch("claude_web_backup.backup.load_accounts")
-@patch("claude_web_backup.backup.backup_account")
-def test_run_backup_skips_reconcile_when_account_has_failures(
-    mock_backup_account, mock_accounts, mock_reconcile, tmp_path
-):
-    mock_accounts.return_value = [Account(slug="personal", token=TOKEN)]
-    mock_backup_account.return_value = BackupReport(failures=["personal: boom"])
-
-    assert run_backup(tmp_path, reconcile=True) == FAILED_AND_NOTIFIED
-    mock_reconcile.assert_not_called()
-
-
-@patch("claude_web_backup.backup._reconcile_account")
-@patch("claude_web_backup.backup.load_accounts")
-@patch("claude_web_backup.backup.backup_account")
-def test_run_backup_reconciles_when_account_succeeds(
-    mock_backup_account, mock_accounts, mock_reconcile, tmp_path
-):
-    mock_accounts.return_value = [Account(slug="personal", token=TOKEN)]
-    mock_backup_account.return_value = BackupReport(backed_up=["personal/A"])
-    mock_reconcile.return_value = ["personal/stale.md"]
-
-    assert run_backup(tmp_path, reconcile=True) == 0
-    mock_reconcile.assert_called_once_with(tmp_path / "personal", tmp_path)
-
-
-# ------------------------------------------------------------------- _reconcile_account
-#
-# Pure filesystem logic — no SDK mocking needed. Manifests are hand-written in the
-# same shape claude-client's own _manifest.save() produces.
-
-
-def test_reconcile_removes_orphan_project_directory(tmp_path):
-    account_dir = tmp_path / "personal"
-    kept = [f"kept-project-{i}" for i in range(9)]
-    _write_manifest(account_dir, kept)
-    for name in kept:
-        (account_dir / name).mkdir(parents=True)
-    (account_dir / "orphan-project").mkdir(parents=True)  # 1 of 10 dirs, under the 20% tripwire
-
-    removed = _reconcile_account(account_dir, tmp_path)
-
-    assert not (account_dir / "orphan-project").exists()
-    for name in kept:
-        assert (account_dir / name).exists()
-    assert str(account_dir / "orphan-project") in removed
-
-
-def test_reconcile_removes_orphan_doc_and_conversation(tmp_path):
-    account_dir = tmp_path / "personal"
-    project_dir = account_dir / "my-project"
-    _write_manifest(account_dir, ["my-project"])
-    _write_manifest(project_dir / "docs", ["keep.md"])
-    _write_manifest(project_dir / "conversations", ["keep-abcd1234.md"])
-    (project_dir / "docs" / "keep.md").write_text("kept")
-    (project_dir / "docs" / "stale.md").write_text("stale")
-    (project_dir / "conversations" / "keep-abcd1234.md").write_text("kept")
-    (project_dir / "conversations" / "stale-deadbeef.md").write_text("stale")
-    (project_dir / "project.md").write_text("metadata")
-
-    removed = _reconcile_account(account_dir, tmp_path)
-
-    assert not (project_dir / "docs" / "stale.md").exists()
-    assert not (project_dir / "conversations" / "stale-deadbeef.md").exists()
-    assert (project_dir / "docs" / "keep.md").exists()
-    assert (project_dir / "conversations" / "keep-abcd1234.md").exists()
-    assert (project_dir / "project.md").exists()  # never tracked in any manifest, always kept
-    assert len(removed) == 2
-
-
-def test_reconcile_keeps_manifest_sidecars(tmp_path):
-    account_dir = tmp_path / "personal"
-    _write_manifest(account_dir, ["my-project"])
-    (account_dir / "my-project").mkdir(parents=True)
-    (account_dir / ".claude-pull-manifest.json.tmp").write_text("{}")
-    (account_dir / ".claude-pull-manifest.json.corrupt").write_text("not json")
-
-    removed = _reconcile_account(account_dir, tmp_path)
-
-    assert removed == []
-    assert (account_dir / ".claude-pull-manifest.json.tmp").exists()
-    assert (account_dir / ".claude-pull-manifest.json.corrupt").exists()
-
-
-def test_reconcile_refuses_when_manifest_missing(tmp_path):
-    account_dir = tmp_path / "personal"
-    account_dir.mkdir(parents=True)
-    (account_dir / "some-project").mkdir()
-
-    removed = _reconcile_account(account_dir, tmp_path)
-
-    assert removed == []
-    assert (account_dir / "some-project").exists()
-
-
-def test_reconcile_refuses_dir_outside_backup_root(tmp_path):
-    outside = tmp_path.parent / "not-under-backup-root"
-    outside.mkdir(exist_ok=True)
-    _write_manifest(outside, [])
-
-    removed = _reconcile_account(outside, tmp_path)
-
-    assert removed == []
-
-
-def test_reconcile_never_touches_git(tmp_path):
-    account_dir = tmp_path / "personal"
-    _write_manifest(account_dir, ["my-project"])
-    (account_dir / "my-project").mkdir(parents=True)
-    git_dir = account_dir / ".git"
-    git_dir.mkdir()
-    (git_dir / "HEAD").write_text("ref: refs/heads/main")
-
-    _reconcile_account(account_dir, tmp_path)
-
-    assert (git_dir / "HEAD").exists()
-
-
-def test_reconcile_tripwire_refuses_when_most_projects_would_be_removed(tmp_path):
-    account_dir = tmp_path / "personal"
-    # Manifest names only 1 of 5 existing project dirs — looks like a partial/incorrect
-    # pull, not genuine web-side deletions. Must refuse rather than rmtree 4 of 5.
-    _write_manifest(account_dir, ["kept-project"])
-    for name in ["kept-project", "p2", "p3", "p4", "p5"]:
-        (account_dir / name).mkdir(parents=True)
-
-    removed = _reconcile_account(account_dir, tmp_path)
-
-    assert removed == []
-    for name in ["kept-project", "p2", "p3", "p4", "p5"]:
-        assert (account_dir / name).exists()
-
-
-def test_reconcile_keeps_conversations_dir_but_sweeps_stale_files_inside_it(tmp_path):
-    """The account-level conversations/ directory is never itself a project, so it's
-    absent from the project-slug manifest — must not be rmtree'd wholesale, but its own
-    orphan files must still be cleaned up against its own manifest, same as any other
-    docs/conversations subdir."""
-    account_dir = tmp_path / "personal"
-    _write_manifest(account_dir, ["my-project"])
-    (account_dir / "my-project").mkdir(parents=True)
-
-    standalone_dir = account_dir / "conversations"
-    _write_manifest(standalone_dir, ["keep-chat-abcd1234.md"])
-    (standalone_dir / "keep-chat-abcd1234.md").write_text("kept")
-    (standalone_dir / "stale-chat-deadbeef.md").write_text("stale")
-
-    removed = _reconcile_account(account_dir, tmp_path)
-
-    assert standalone_dir.exists()  # never removed wholesale
-    assert (standalone_dir / "keep-chat-abcd1234.md").exists()
-    assert not (standalone_dir / "stale-chat-deadbeef.md").exists()
-    assert str(standalone_dir / "stale-chat-deadbeef.md") in removed
-
-
-def test_reconcile_tripwire_excludes_conversations_dir_from_project_count(tmp_path):
-    """The conversations/ dir must not inflate the tripwire's denominator — a project
-    manifest naming every real project dir should never be refused just because
-    conversations/ (not a project) is also present on disk."""
-    account_dir = tmp_path / "personal"
-    _write_manifest(account_dir, ["kept-project"])
-    (account_dir / "kept-project").mkdir(parents=True)
-    _write_manifest(account_dir / "conversations", [])
-
-    removed = _reconcile_account(account_dir, tmp_path)
-
-    assert (account_dir / "kept-project").exists()
-    assert (account_dir / "conversations").exists()
-    assert removed == []
-
-
-# --------------------------------------------------------- attachments (conversation images)
-#
-# claude-client saves images under conversations/attachments/<conv_uuid>/ and lists each
-# conversation's saved paths in its manifest entry's `attachments` field.
-
-
-def _write_conversations_manifest(directory, entries: dict[str, dict]) -> None:
-    """Write a conversations manifest verbatim: {uuid: {filename, updated_at, attachments?}}."""
-    directory.mkdir(parents=True, exist_ok=True)
-    (directory / ".claude-pull-manifest.json").write_text(json.dumps(entries), encoding="utf-8")
-
-
-def _write_image(conversations_dir, conv_uuid: str, name: str):
-    path = conversations_dir / "attachments" / conv_uuid / name
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(b"webp")
-    return path
-
-
-@pytest.fixture
-def project_conversations(tmp_path):
-    """An account with one project whose conversations dir has one kept conversation."""
-    account_dir = tmp_path / "personal"
-    _write_manifest(account_dir, ["my-project"])
-    conversations_dir = account_dir / "my-project" / "conversations"
-    conversations_dir.mkdir(parents=True)
-    (conversations_dir / "chat-aaaa1111.md").write_text("kept")
-    return account_dir, conversations_dir
-
-
-def test_reconcile_keeps_listed_attachments(tmp_path, project_conversations):
-    account_dir, conversations_dir = project_conversations
-    kept = _write_image(conversations_dir, "conv-a", "file-1-shot.webp")
-    _write_conversations_manifest(
-        conversations_dir,
-        {
-            "conv-a": {
-                "filename": "chat-aaaa1111.md",
-                "updated_at": "2026-11-08T00:00:00Z",
-                "attachments": ["attachments/conv-a/file-1-shot.webp"],
-            }
-        },
-    )
-
-    removed = _reconcile_account(account_dir, tmp_path)
-
-    assert removed == []
-    assert kept.exists()
-    assert (conversations_dir / "chat-aaaa1111.md").exists()
-
-
-def test_reconcile_removes_unlisted_attachment_and_vanished_conversation_dir(
-    tmp_path, project_conversations
-):
-    account_dir, conversations_dir = project_conversations
-    kept = _write_image(conversations_dir, "conv-a", "file-1-shot.webp")
-    unlisted = _write_image(conversations_dir, "conv-a", "file-2-stale.webp")
-    vanished = _write_image(conversations_dir, "conv-gone", "file-3-old.webp")
-    _write_conversations_manifest(
-        conversations_dir,
-        {
-            "conv-a": {
-                "filename": "chat-aaaa1111.md",
-                "updated_at": "2026-11-08T00:00:00Z",
-                "attachments": ["attachments/conv-a/file-1-shot.webp"],
-            }
-        },
-    )
-
-    removed = _reconcile_account(account_dir, tmp_path)
-
-    assert kept.exists()
-    assert not unlisted.exists()
-    assert not vanished.parent.exists()
-    assert sorted(removed) == sorted([str(unlisted), str(vanished.parent)])
-
-
-def test_reconcile_leaves_attachments_untouched_for_pre_attachments_manifest(
-    tmp_path, project_conversations
-):
-    """An entry without an `attachments` field (written by an older claude-client) means
-    the manifest doesn't know which images belong — fail closed, delete nothing under
-    attachments/, while the .md sweep itself still runs."""
-    account_dir, conversations_dir = project_conversations
-    image = _write_image(conversations_dir, "conv-a", "file-1-shot.webp")
-    other = _write_image(conversations_dir, "conv-gone", "file-3-old.webp")
-    (conversations_dir / "stale-deadbeef.md").write_text("stale")
-    _write_manifest(conversations_dir, ["chat-aaaa1111.md"])  # no `attachments` fields
-
-    removed = _reconcile_account(account_dir, tmp_path)
-
-    assert image.exists()
-    assert other.exists()
-    assert removed == [str(conversations_dir / "stale-deadbeef.md")]
-
-
-def test_reconcile_leaves_attachments_untouched_when_one_entry_lacks_the_field(
-    tmp_path, project_conversations
-):
-    account_dir, conversations_dir = project_conversations
-    vanished = _write_image(conversations_dir, "conv-gone", "file-3-old.webp")
-    _write_conversations_manifest(
-        conversations_dir,
-        {
-            "conv-a": {"filename": "chat-aaaa1111.md", "updated_at": "", "attachments": []},
-            "conv-b": {"filename": "chat-bbbb2222.md", "updated_at": ""},
-        },
-    )
-
-    _reconcile_account(account_dir, tmp_path)
-
-    assert vanished.exists()
-
-
-def test_reconcile_leaves_attachments_untouched_when_manifest_missing(
-    tmp_path, project_conversations
-):
-    account_dir, conversations_dir = project_conversations
-    image = _write_image(conversations_dir, "conv-a", "file-1-shot.webp")
-
-    removed = _reconcile_account(account_dir, tmp_path)
-
-    assert removed == []
-    assert image.exists()
-
-
-def test_reconcile_sweeps_standalone_attachments(tmp_path):
-    account_dir = tmp_path / "personal"
-    _write_manifest(account_dir, [])
-    standalone_dir = account_dir / "conversations"
-    (standalone_dir).mkdir(parents=True)
-    (standalone_dir / "chat-aaaa1111.md").write_text("kept")
-    kept = _write_image(standalone_dir, "conv-a", "file-1-shot.webp")
-    vanished = _write_image(standalone_dir, "conv-gone", "file-3-old.webp")
-    _write_conversations_manifest(
-        standalone_dir,
-        {
-            "conv-a": {
-                "filename": "chat-aaaa1111.md",
-                "updated_at": "2026-11-08T00:00:00Z",
-                "attachments": ["attachments/conv-a/file-1-shot.webp"],
-            }
-        },
-    )
-
-    removed = _reconcile_account(account_dir, tmp_path)
-
-    assert kept.exists()
-    assert removed == [str(vanished.parent)]
