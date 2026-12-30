@@ -35,7 +35,9 @@ before it starts, and a snapshot that couldn't be made.
 ```
 $CLAUDE_BACKUP_DIR/
   personal/
+    .claude-pull-orgs.json   # which organization each project came from
     conversations/         # standalone (non-project) chats, one .md per conversation
+      .claude-pull-orgs.json   # the same for these chats
       attachments/
         {conversation-uuid}/   # images uploaded to that chat (webp previews), linked from its .md
     {project-slug}/
@@ -160,8 +162,46 @@ If a whole project failed, or its `project.md`, the account pull is repeated onc
 later, and the second result counts. A single failed chat or doc doesn't trigger that: it waits
 for the next run.
 
+An answer from claude.ai without its main field, like a listing that isn't a list or a chat
+without its messages, is a failure too, not an empty result: the old copy stays.
+
 Not failures: parts of a chat the client can't show, and project files without a download.
 Each has a mark on disk and a line in the log, and the run still exits 0.
+
+So does a chat that claude.ai sent with a part missing. It's saved with a `[Not shown: …]` mark
+and fetched again every night until it comes whole. In the log that's an
+`Incomplete or out of place: <file> …` line for the same chat night after night. What was
+fetched replaces the copy on disk, even a fuller one, so text that went missing is then only in
+git: `git -C "${CLAUDE_BACKUP_DIR:?}" log -p -- <path of the chat>`.
+
+### Skipped organizations
+
+An account's organizations share its folders. One that claude.ai sends without its
+`capabilities`, or without chat after it was backed up, is skipped as a whole: nothing of it is
+asked for or deleted, also with `--prune`, and the run fails with one line for it:
+
+```
+personal: organization <org-id>: malformed (capabilities)
+personal: organization <org-id>: listing gone (no chat)
+```
+
+For the first one, wait a night. The second one comes back every night for as long as
+claude.ai answers that way. Many organizations never have chat, so one without it is only
+reported if `.claude-pull-orgs.json` or `memory/` shows it was backed up before. If no
+organization with chat is left, the line says so instead and nothing of the account changes.
+
+If an organization lost chat for good, this stops its report (only the `no chat` one):
+
+```bash
+ORG_ID=...   # from the notification
+account="${CLAUDE_BACKUP_DIR:?}/personal"   # the account it names
+rm "$account/.claude-pull-orgs.json" "$account/conversations/.claude-pull-orgs.json"
+rm -r "$account/memory/${ORG_ID:?}"   # skip it if there's no such folder
+```
+
+Its projects and chats stay, and the log keeps saying `Keeping … item(s)` about them. That
+lasts as long as claude.ai still lists the organization: once it's gone from that list,
+`--prune` deletes them like anything else gone from the web. Git has them, and the memory files.
 
 A transient network error (DNS not resolving, connection refused, timeout — e.g. the
 nightly timer firing right as the machine wakes up, before Wi-Fi has actually come up) is
@@ -197,8 +237,18 @@ when:
 chat once and makes one large commit.** Older versions left content out of the chats (pasted
 texts, tool results) and didn't save `files/`. That run is slow, rewrites only the files that
 gain content, and adds the project files. A chat that fails in it is tried again the next
-night. **Don't go back to an older client on that mirror:** it takes the new manifests for
-corrupt, fetches everything again and writes the chats without the new content.
+night. **Don't go back to a client older than `be702f7` on that mirror:** it takes the new
+manifests for corrupt, fetches everything again and writes the chats without the new content.
+
+**Gotcha: the first run after updating from claude-client `be702f7` fetches every chat once
+more.** It's slow. Its commit changes the conversation manifests and adds the
+`.claude-pull-orgs.json` files. A chat's `.md` only changes if it was edited on the web, comes
+with a part missing, or had been saved without its content.
+
+**Gotcha: before going back to `be702f7`, turn pruning off** (remove `CLAUDE_BACKUP_PRUNE` from
+`.env.backup`, and don't pass `--prune`). The files are fine for it, but it takes an
+organization it can't see for a deleted one: with pruning on, it deletes that organization's
+projects and chats, and the run still exits 0.
 
 **There's no dry-run for `--prune`** — claude-client deletes internally and offers no
 preview hook. Lean on git instead: run manually, inspect before the nightly run commits it

@@ -77,20 +77,23 @@ def image(file_uuid: str) -> dict:
 
 class FakeClaude:
     def __init__(self) -> None:
+        # {organization uuid: its capabilities}. None: it's listed without any.
+        self.orgs: dict[str, list[str] | None] = {ORG: ["chat"]}
         self.projects: dict[str, dict] = {}
         self.docs: dict[str, list[dict]] = {}
         self.conversations: dict[str, dict] = {}
         self.files: dict[str, list[dict]] = {}  # uploaded to a project
-        self.memory: dict[str, tuple[str, str]] = {}  # {path: (version, content)}
+        self.memory: dict[tuple[str, str], str] = {}  # {(organization, path): content}
         self.faults: dict[str, Exception | FakeResponse] = {}
         # From the first request matching this on, every answer is DEAD_TOKEN.
         self.token_dies_at: str | None = None
         self.token_is_dead = False
         self.requested: list[str] = []  # every URL asked for, in order
 
-    def add_project(self, uuid: str, name: str = "Project") -> str:
+    def add_project(self, uuid: str, name: str = "Project", *, org: str = ORG) -> str:
         self.projects[uuid] = {
             "uuid": uuid,
+            "organization_uuid": org,
             "name": name,
             "description": "",
             "prompt_template": "",
@@ -128,9 +131,11 @@ class FakeClaude:
         project: str | None = None,
         updated_at: str = "t1",
         files: list[dict] | None = None,
+        org: str = ORG,
     ) -> None:
         self.conversations[uuid] = {
             "uuid": uuid,
+            "organization_uuid": org,
             "name": title,
             "updated_at": updated_at,
             "project_uuid": project,
@@ -144,6 +149,9 @@ class FakeClaude:
                 }
             ],
         }
+
+    def add_memory(self, path: str, content: str, *, org: str = ORG) -> None:
+        self.memory[org, path] = content
 
     # ------------------------------------------------------------------ http
 
@@ -172,14 +180,21 @@ class FakeClaude:
                 return fault
         path, _, query = url.removeprefix("https://claude.ai/api/").partition("?")
         if path == "organizations":
-            return FakeResponse.of([{"uuid": ORG, "name": ORG, "capabilities": ["chat"]}])
+            return FakeResponse.of(
+                [
+                    {"uuid": org, "name": org}
+                    | ({} if capabilities is None else {"capabilities": capabilities})
+                    for org, capabilities in self.orgs.items()
+                ]
+            )
         if re.fullmatch(r"[^/]+/files/[^/]+/preview", path):
             return FakeResponse(IMAGE_BYTES, 200, {"content-type": "image/webp"})
         if re.fullmatch(r"[^/]+/files/[^/]+/document_pdf", path):
             return FakeResponse(PDF_BYTES, 200, {"content-type": "application/pdf"})
+        org = path.split("/")[1]
         match path.split("/")[2:]:
             case ["projects"]:
-                return FakeResponse.of(list(self.projects.values()))
+                return FakeResponse.of(_of(org, self.projects))
             case ["projects", project]:
                 return FakeResponse.of(self.projects[project])
             case ["projects", project, "docs"]:
@@ -191,20 +206,23 @@ class FakeClaude:
                 page, has_more = _page(chats, query)
                 return FakeResponse.of({"data": page, "pagination": {"has_more": has_more}})
             case ["chat_conversations"]:
-                return FakeResponse.of(_page(list(self.conversations.values()), query)[0])
+                return FakeResponse.of(_page(_of(org, self.conversations), query)[0])
             case ["chat_conversations", uuid]:
                 return FakeResponse.of(self.conversations[uuid])
             case ["memory"]:
                 return FakeResponse.of({"memory": "", "controls": []})
             case ["melange", "list"]:
-                return FakeResponse.of(
-                    {"data": [{"path": p, "version": v} for p, (v, _) in self.memory.items()]}
-                )
+                paths = [p for o, p in self.memory if o == org]
+                return FakeResponse.of({"data": [{"path": p, "version": "v1"} for p in paths]})
             case ["melange", "read"]:
-                version, content = self.memory[(payload or {})["path"]]
-                return FakeResponse.of({"version": version, "content": content})
+                content = self.memory[org, (payload or {})["path"]]
+                return FakeResponse.of({"version": "v1", "content": content})
         # Not an Exception, so no pull can swallow it as one item's failure.
         pytest.fail(f"unexpected URL {url}")
+
+
+def _of(org: str, items: dict[str, dict]) -> list[dict]:
+    return [item for item in items.values() if item["organization_uuid"] == org]
 
 
 def _page(chats: list[dict], query: str) -> tuple[list[dict], bool]:

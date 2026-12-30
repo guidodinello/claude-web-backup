@@ -133,8 +133,14 @@ def _project(
     return result
 
 
-def _pulled(*projects: ProjectPullResult, deleted: tuple[str, ...] = ()) -> AccountPullResult:
+def _pulled(
+    *projects: ProjectPullResult,
+    deleted: tuple[str, ...] = (),
+    orgs: tuple[NotSaved, ...] = (),
+) -> AccountPullResult:
     result = AccountPullResult()
+    for item in orgs:
+        result.orgs.fail(item)
     for project in projects:
         result[project.name] = project
         result.projects.append(project)
@@ -471,6 +477,45 @@ def test_an_error_in_a_later_call_does_not_hide_earlier_failures(back_up):
         CHAT_FAILURE,
         "personal/conversations: conversation plans-chat-1.md [chat-1]: http (500)",
     ]
+
+
+def _no_chat(org_id: str) -> NotSaved:
+    return _failed(ItemKind.ORGANIZATION, org_id, org_id, FailureCause.LISTING_GONE, "no chat")
+
+
+ORG_FAILURE = "personal: organization org-2: listing gone (no chat)"
+
+
+def test_an_organization_that_every_pull_missed_is_one_failure(back_up):
+    gone = _no_chat("org-2")
+    client = _mock_client(
+        _pulled(_project("A", error=BOOM), orgs=(gone,)),
+        _pulled(_project("A"), orgs=(gone,)),
+        standalone=_pull_report({}, gone),
+        memory=_pull_report({}, gone),
+    )
+
+    assert back_up(client).failures == [ORG_FAILURE]
+
+
+@pytest.mark.parametrize("source", ["standalone", "memory"])
+def test_an_organization_that_one_pull_missed_is_a_failure(back_up, source):
+    client = _mock_client(**{source: _pull_report({}, _no_chat("org-2"))})
+
+    assert back_up(client).failures == [ORG_FAILURE]
+
+
+def test_missed_organizations_come_before_the_items(back_up):
+    """The notification is cut at the end."""
+    client = _mock_client(_pulled(_project("A", CHAT), orgs=(_no_chat("org-2"),)))
+
+    assert back_up(client).failures == [ORG_FAILURE, CHAT_FAILURE]
+
+
+def test_an_account_whose_organization_was_missed_is_not_called_empty(back_up, caplog):
+    back_up(_mock_client(_pulled(orgs=(_no_chat("org-2"),))))
+
+    assert "no projects found" not in caplog.text
 
 
 # ---------------------------------------------------------------------- run_backup

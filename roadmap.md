@@ -89,3 +89,8 @@
   September, nothing else called it, and its safety check didn't do what the README said. Git
   has the code. `--prune` only deletes what a previous manifest lists, so leftovers that no
   manifest knows, for example after a manifest is reset, are now removed by hand.
+- [x] **Incomplete answers are failures** — done 2026-12-30, with the lock at `claude-client`
+  `754b375`. A listing that isn't a list, a chat without its messages or an organization without
+  `capabilities` used to read as "empty", which could overwrite a good copy, or delete it with
+  pruning on, while the night looked fine. This repo only had to report a skipped organization
+  once: every pull lists it, and only the projects pull may remember it.

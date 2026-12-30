@@ -153,7 +153,8 @@ class BackupReport:
     standalone: PullReport = field(default_factory=PullReport)
     memory: PullReport = field(default_factory=PullReport)
     backed_up: list[str] = field(default_factory=list)
-    # One line per item in a `not_saved` list, plus the error that stopped the account, if any.
+    # One line per item in a `not_saved` list (an organization only once, however many pulls
+    # list it), plus the error that stopped the account, if any.
     failures: list[str] = field(default_factory=list)
 
     @property
@@ -350,9 +351,28 @@ def backup_account(account: Account, out_root: str | Path, *, prune: bool = Fals
     return report
 
 
+def _missed_organizations(report: BackupReport) -> list[NotSaved]:
+    """The organizations that a pull skipped, once each.
+
+    All the pulls are asked: an organization that lost chat is only listed by those that had
+    saved something of it before.
+    """
+    pulls = [*(pulled.orgs for pulled in report.project_passes), report.standalone, report.memory]
+    missed = {
+        item.id: item
+        for pull in pulls
+        for item in pull.not_saved
+        if item.kind is ItemKind.ORGANIZATION
+    }
+    return list(missed.values())
+
+
 def _add_outcomes(account_slug: str, report: BackupReport) -> None:
     """Fill `backed_up` and `failures` from the client's reports, and log what they say."""
     outcomes = _merge_passes(report.project_passes)
+    # A skipped organization isn't about one folder. It goes before the items, because a long
+    # notification is cut at the end.
+    report.failures += [f"{account_slug}: {item}" for item in _missed_organizations(report)]
     if not outcomes and report.ok:
         logger.warning("Account '%s': no projects found in any chat-capable org", account_slug)
 
@@ -368,7 +388,11 @@ def _add_outcomes(account_slug: str, report: BackupReport) -> None:
         (_CONVERSATIONS_DIR, report.standalone),
         (_MEMORY_DIR, report.memory),
     ):
-        report.failures += [f"{account_slug}/{folder}: {item}" for item in pulled.not_saved]
+        report.failures += [
+            f"{account_slug}/{folder}: {item}"
+            for item in pulled.not_saved
+            if item.kind is not ItemKind.ORGANIZATION
+        ]
 
     if report.pruned:
         logger.info(
