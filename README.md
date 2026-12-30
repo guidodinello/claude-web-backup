@@ -231,7 +231,11 @@ when:
 - the file was there before the first manifest;
 - a manifest is deleted, or is corrupt (claude-client renames it to `.corrupt` and starts over);
 - a doc or chat was renamed on the web, and a run without `--prune` pulled it;
-- `--prune` couldn't fully delete a gone project's folder.
+- `--prune` couldn't fully delete a gone project's folder;
+- the account has a skipped organization, even one that never had chat, and
+  `.claude-pull-orgs.json` doesn't say which organization the item came from. That's so for
+  anything deleted on the web before the first run that wrote that file. The log says
+  `Keeping … item(s)`.
 
 **Gotcha: the first run after updating from a claude-client older than `be702f7` fetches every
 chat once and makes one large commit.** Older versions left content out of the chats (pasted
