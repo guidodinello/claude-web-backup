@@ -354,8 +354,8 @@ def backup_account(account: Account, out_root: str | Path, *, prune: bool = Fals
 def _missed_organizations(report: BackupReport) -> list[NotSaved]:
     """The organizations that a pull skipped, once each.
 
-    All the pulls are asked: an organization that lost chat is only listed by those that had
-    saved something of it before.
+    All the pulls are asked: an organization that lost chat is only listed by those that
+    already know it, from their record or its memory folder, even if nothing of it was saved.
     """
     pulls = [*(pulled.orgs for pulled in report.project_passes), report.standalone, report.memory]
     missed = {

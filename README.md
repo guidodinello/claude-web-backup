@@ -174,6 +174,12 @@ and fetched again every night until it comes whole. In the log that's an
 fetched replaces the copy on disk, even a fuller one, so text that went missing is then only in
 git: `git -C "${CLAUDE_BACKUP_DIR:?}" log -p -- <path of the chat>`.
 
+A transient network error (DNS not resolving, connection refused, timeout — e.g. the
+nightly timer firing right as the machine wakes up, before Wi-Fi has actually come up) is
+retried with exponential backoff (4 attempts, starting at 5s) before being counted as a
+failure, when it would stop the whole account. One that only costs an item isn't retried until
+the next run. Neither is an expired/invalid session token: no amount of waiting fixes that.
+
 ### Skipped organizations
 
 An account's organizations share its folders. One that claude.ai sends without its
@@ -188,26 +194,38 @@ personal: organization <org-id>: listing gone (no chat)
 For the first one, wait a night. The second one comes back every night for as long as
 claude.ai answers that way. Many organizations never have chat, so one without it is only
 reported if `.claude-pull-orgs.json` or `memory/` shows it was backed up before. If no
-organization with chat is left, the line says so instead and nothing of the account changes.
+organization with chat is left, the run fails saying that the account has none, sometimes with
+an organization line next to it, and nothing of the account changes.
 
-If an organization lost chat for good, this stops its report (only the `no chat` one):
+If an organization lost chat for good, this stops its report (only the `no chat` one). It
+takes that organization out of both `.claude-pull-orgs.json` files and removes its memory
+folder, so the others stay remembered. Run it from the checkout, while no backup is running:
 
 ```bash
 ORG_ID=...   # from the notification
 account="${CLAUDE_BACKUP_DIR:?}/personal"   # the account it names
-rm "$account/.claude-pull-orgs.json" "$account/conversations/.claude-pull-orgs.json"
+uv run python -c '
+import json, pathlib, sys
+org, account = sys.argv[1], pathlib.Path(sys.argv[2])
+paths = [account / folder / ".claude-pull-orgs.json" for folder in (".", "conversations")]
+records = {path: json.loads(path.read_bytes()) for path in paths if path.is_file()}
+if not any(org in record for record in records.values()):
+    sys.exit(f"{org} is in neither file: nothing changed")
+for path, record in records.items():
+    if record.pop(org, None) is not None:
+        new = path.with_name(path.name + ".new")
+        new.write_text(json.dumps(record, indent=2, sort_keys=True))
+        new.replace(path)
+' "${ORG_ID:?}" "$account"
 rm -r "$account/memory/${ORG_ID:?}"   # skip it if there's no such folder
 ```
+
+`is in neither file` with the right id means that only the memory folder remembers it: then the
+`rm` is all it takes.
 
 Its projects and chats stay, and the log keeps saying `Keeping … item(s)` about them. That
 lasts as long as claude.ai still lists the organization: once it's gone from that list,
 `--prune` deletes them like anything else gone from the web. Git has them, and the memory files.
-
-A transient network error (DNS not resolving, connection refused, timeout — e.g. the
-nightly timer firing right as the machine wakes up, before Wi-Fi has actually come up) is
-retried with exponential backoff (4 attempts, starting at 5s) before being counted as a
-failure, when it would stop the whole account. One that only costs an item isn't retried until
-the next run. Neither is an expired/invalid session token: no amount of waiting fixes that.
 
 ## Pruning
 

@@ -87,8 +87,9 @@ def test_load_accounts_ignores_unrelated_env_vars(monkeypatch):
 # --------------------------------------------------------------------- backup_account
 #
 # backup_account turns the client's reports into one BackupReport: every item in a
-# `not_saved` list is one failure, and a failed project triggers one retry pass of the whole
-# account pull before being reported as final. The pull itself is claude-client's job.
+# `not_saved` list is one failure (an organization only once, however many pulls list it), and a
+# failed project triggers one retry pass of the whole account pull before being reported as
+# final. The pull itself is claude-client's job.
 
 
 def _failed(
