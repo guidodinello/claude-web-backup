@@ -212,20 +212,23 @@ what it saved):
 
 ```bash
 uv run claude-backup --prune --no-commit
-git -C "$CLAUDE_BACKUP_DIR" status --short
-git -C "$CLAUDE_BACKUP_DIR" diff --stat
+git -C "${CLAUDE_BACKUP_DIR:?}" status --short
+git -C "${CLAUDE_BACKUP_DIR:?}" diff --stat
 # looks wrong? undo before anything commits it:
-git -C "$CLAUDE_BACKUP_DIR" checkout -- . && git -C "$CLAUDE_BACKUP_DIR" clean -fd
+git -C "${CLAUDE_BACKUP_DIR:?}" checkout -- . && git -C "${CLAUDE_BACKUP_DIR:?}" clean -fd
 ```
+
+`:?` stops the command when `CLAUDE_BACKUP_DIR` isn't set in your shell. Without it, `git -C ""`
+runs in the current folder, and the undo would throw away uncommitted work there.
 
 `--reconcile` logs every path it removes at INFO before deleting it, so the journal is a
 readable record even after it's committed. Recovering something pruned in error, any time
 after it's committed:
 
 ```bash
-git -C "$CLAUDE_BACKUP_DIR" log --diff-filter=D --name-only   # find which commit deleted it
-git -C "$CLAUDE_BACKUP_DIR" show <commit>~1:<path>             # view its last content
-git -C "$CLAUDE_BACKUP_DIR" checkout <commit>~1 -- <path>      # restore it
+git -C "${CLAUDE_BACKUP_DIR:?}" log --diff-filter=D --name-only   # find which commit deleted it
+git -C "${CLAUDE_BACKUP_DIR:?}" show <commit>~1:<path>             # view its last content
+git -C "${CLAUDE_BACKUP_DIR:?}" checkout <commit>~1 -- <path>      # restore it
 ```
 
 ## Scheduling — systemd user timer
