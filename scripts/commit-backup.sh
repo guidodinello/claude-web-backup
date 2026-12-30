@@ -54,8 +54,10 @@ BOTH_FAILED=5
 
 # Git as if this machine had no settings of its own: an ignore file of the user's could leave
 # files out of the history, line ending and filter settings could change them, and signing or a
-# global hook could stop the commit. The `-c` ones also cover what a git older than 2.32, which
-# doesn't know GIT_CONFIG_GLOBAL, would still read.
+# global hook could stop the commit. A git older than 2.32 doesn't know GIT_CONFIG_GLOBAL and
+# still reads the global file. There the `-c` options override three settings of it, and nothing
+# else: the ignore file, the attributes file and commit signing. A global `core.hooksPath` or
+# `core.autocrlf` still applies.
 isolated_git() {
     GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 \
         git -c core.excludesFile=/dev/null -c core.attributesFile=/dev/null \

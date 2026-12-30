@@ -778,6 +778,7 @@ def test_a_project_that_fails_twice_is_one_line_and_a_partial_commit(
     assert night() == FAILED_AND_NOTIFIED
 
     _assert_history(out, _partial(1))
+    assert sum(f"/projects/{P}/docs" in url for url in server.requested) == 2
     assert "personal/second/project.md" in committed(out)
     assert notified()[0].splitlines() == [
         "1 failure(s):",
@@ -984,6 +985,16 @@ def test_a_one_off_copy_deletes_nothing(server, wrong_folder, monkeypatch):
     assert (wrong_folder / ".claude-pull.part").exists()
 
 
+def test_a_run_that_will_not_commit_deletes_nothing(server, out, monkeypatch):
+    _claude_backup(monkeypatch, "--commit")
+    leftover = out / "personal/.claude-pull.part"
+    leftover.write_text("half")
+
+    assert _claude_backup(monkeypatch, "--no-commit") == 0
+
+    assert leftover.exists()
+
+
 def test_a_first_run_killed_at_its_first_file_does_not_block_the_next(new_unit_night, out):
     (out / "personal").mkdir(parents=True)
     (out / "personal/.claude-pull.part").write_text("half a record")
@@ -1000,3 +1011,21 @@ def test_a_half_written_file_is_not_taken_for_a_record(server, out, monkeypatch,
     monkeypatch.setenv("CLAUDE_BACKUP_DIR", str(out / "personal"))
 
     assert _claude_backup(monkeypatch) == FAILED_AND_NOTIFIED
+
+
+@pytest.mark.parametrize("slug", ["conversations", "docs", "files", "memory"])
+def test_an_account_named_like_a_folder_inside_a_backup_is_refused(
+    server, out, monkeypatch, notified, slug
+):
+    """Its folder would not be taken for an account's, so the next run would refuse the backup."""
+    monkeypatch.setenv(f"CLAUDE_BACKUP_TOKEN_{slug.upper()}", "synthetic-token")
+
+    assert _claude_backup(monkeypatch, "--commit") == FAILED_AND_NOTIFIED
+
+    assert server.requested == []
+    assert not out.exists()
+    assert notified() == [
+        f"1 failure(s):\nno account can be named {slug}, so nothing was saved. Rename "
+        f"CLAUDE_BACKUP_TOKEN_{slug.upper()}, and the {slug} folder in the backup folder if "
+        "there is one, to the same new name (the folder's in lowercase)."
+    ]

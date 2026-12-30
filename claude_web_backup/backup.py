@@ -48,6 +48,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from functools import partial
+from http import HTTPStatus
 from pathlib import Path
 
 from claude_client import (
@@ -77,7 +78,11 @@ _MAX_ATTEMPTS = 4
 _INITIAL_BACKOFF_SECONDS = 5.0
 # A project that failed is pulled once more, on its own, after this wait.
 _PROJECT_RETRY_BACKOFF_SECONDS = 10.0
-_FULL_DISK = frozenset({errno.ENOSPC, errno.EDQUOT})
+# The disk itself is unusable. With `_stops_account`, a copy of claude-client's `stops_run`
+# (in its `_outcome.py`, which isn't public): keep the two alike.
+_UNUSABLE_DISK = frozenset(
+    {errno.ENOSPC, errno.EDQUOT, errno.EROFS, errno.EIO, errno.EMFILE, errno.ENFILE}
+)
 
 # Found from this file, not from the working directory: uv installs this project in editable
 # mode, so __file__ is inside the checkout that has the script.
@@ -124,6 +129,12 @@ _INNER_DIRS = frozenset({"docs", "files", _CONVERSATIONS_DIR, _MEMORY_DIR})
 _NOT_A_BACKUP = (
     "the backup folder has other things in it and no earlier backup, so nothing was saved. "
     "Set CLAUDE_BACKUP_DIR to your backup, or to a new or empty folder."
+)
+# An account's folder has its name, so one named like those would not count as an account's.
+_RESERVED_NAME = (
+    "no account can be named {0}, so nothing was saved. Rename CLAUDE_BACKUP_TOKEN_{1}, and "
+    "the {0} folder in the backup folder if there is one, to the same new name (the folder's "
+    "in lowercase)."
 )
 
 # The pull statuses that mean the local file matches the web.
@@ -215,18 +226,25 @@ def load_accounts() -> list[Account]:
     return sorted(accounts, key=lambda a: a.slug)
 
 
-def _retry_with_backoff[T](fn: Callable[[], T]) -> T:
+def _is_error_answer(exc: RequestException) -> bool:
+    """True if claude.ai answered with an error status, unlike a connection that failed."""
+    status = getattr(exc.response, "status_code", None)
+    return isinstance(status, int) and status >= HTTPStatus.BAD_REQUEST
+
+
+def _retry_with_backoff[T](fn: Callable[[], T], *, on_error_answer: bool = True) -> T:
     """Retry `fn` with exponential backoff on transient network errors.
 
-    AuthError isn't a RequestException, so it isn't retried — an expired token
-    won't magically become valid on the next attempt.
+    An error status is retried too, unless `on_error_answer` is False. AuthError isn't a
+    RequestException, so it isn't retried — an expired token won't magically become valid on
+    the next attempt.
     """
     delay = _INITIAL_BACKOFF_SECONDS
     for attempt in range(1, _MAX_ATTEMPTS + 1):
         try:
             return fn()
         except RequestException as exc:
-            if attempt == _MAX_ATTEMPTS:
+            if attempt == _MAX_ATTEMPTS or (_is_error_answer(exc) and not on_error_answer):
                 raise
             # Not `exc` itself: the account's own error is logged in full if it gives up.
             logger.warning(
@@ -268,8 +286,12 @@ def _retry_failed_projects(client: ClaudeClient, report: BackupReport, *, prune:
         pull = partial(_pull_project, client, first, prune=prune)
         try:
             # Only the first one waits for the network: an outage still gets the wait, and many
-            # projects that keep failing don't each take as long.
-            pulled = _retry_with_backoff(pull) if position == 0 else pull()
+            # projects that keep failing don't each take as long. An error answer about one
+            # project isn't the network, so it gets one attempt.
+            if position == 0:
+                pulled = _retry_with_backoff(pull, on_error_answer=False)
+            else:
+                pulled = pull()
         except Exception as exc:  # one project's error: its first result stands
             if _stops_account(exc):
                 raise
@@ -288,13 +310,14 @@ def _retry_failed_projects(client: ClaudeClient, report: BackupReport, *, prune:
 
 
 def _stops_account(exc: Exception) -> bool:
-    """True for what isn't about one project: an expired token, a Cloudflare block, a full disk."""
-    if isinstance(exc, AuthError):
-        return not isinstance(exc, ForbiddenError)
+    """True for what isn't about one project: an expired token, a Cloudflare block, an
+    unusable disk or running out of memory."""
+    if isinstance(exc, ForbiddenError):
+        return False
     # A network error is an OSError too, with an errno that means something else.
     if isinstance(exc, OSError) and not isinstance(exc, RequestException):
-        return exc.errno in _FULL_DISK
-    return False
+        return exc.errno in _UNUSABLE_DISK
+    return isinstance(exc, (AuthError, MemoryError))
 
 
 def _pull_project(
@@ -479,6 +502,13 @@ def _failures_of_run(out_dir: str | Path | None, *, prune: bool, commit: Commit)
         )
         logger.error(failure)
         return [failure]
+    reserved = [
+        _RESERVED_NAME.format(a.slug, a.slug.upper()) for a in accounts if a.slug in _INNER_DIRS
+    ]
+    if reserved:
+        for failure in reserved:
+            logger.error(failure)
+        return reserved
 
     # A copy made with --out: it is never committed, so it may go into any folder.
     one_off = bool(out_dir) and commit is Commit.NEVER
@@ -496,12 +526,12 @@ def _failures_of_run(out_dir: str | Path | None, *, prune: bool, commit: Commit)
         logger.error("Can't use the backup folder: %s", exc)
         return [f"can't use the backup folder: {exc.strerror}"]
     try:
-        if not one_off:
-            # Before anything is written: the pull's own records would make the next run
-            # accept the folder.
-            if not _is_backup_folder(out_dir):
-                logger.error("%s: %s", out_dir, _NOT_A_BACKUP)
-                return [_NOT_A_BACKUP]
+        # Before anything is written: the pull's own records would make the next run accept
+        # the folder.
+        if not one_off and not _is_backup_folder(out_dir):
+            logger.error("%s: %s", out_dir, _NOT_A_BACKUP)
+            return [_NOT_A_BACKUP]
+        if commit is not Commit.NEVER:  # else there is no snapshot to keep them out of
             _delete_leftovers(out_dir)
         return _pull_and_commit(accounts, out_dir, prune=prune, commit=commit)
     finally:

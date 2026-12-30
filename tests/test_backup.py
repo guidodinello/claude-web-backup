@@ -16,6 +16,7 @@ import pytest
 from claude_client import (
     AccountPullResult,
     AuthError,
+    CloudflareChallengeError,
     FailureCause,
     ForbiddenError,
     ItemKind,
@@ -26,8 +27,9 @@ from claude_client import (
     Unrendered,
     UnrenderedPart,
 )
+from claude_client._outcome import stops_run
 from claude_client.render import slugify
-from curl_cffi.requests.exceptions import DNSError, RequestException
+from curl_cffi.requests.exceptions import DNSError, HTTPError, RequestException, Timeout
 
 from claude_web_backup.backup import (
     Account,
@@ -40,6 +42,8 @@ from claude_web_backup.backup import (
     main,
     run_backup,
 )
+
+from .fake_claude import status
 
 TOKEN = "sk-ant-sid01-test"
 FAILED_AND_NOTIFIED = 80
@@ -313,20 +317,71 @@ def test_a_token_that_dies_in_a_retry_stops_the_account_and_keeps_what_was_retri
     client.conversations.pull_standalone.assert_not_called()
 
 
-def test_a_full_disk_in_a_retry_stops_the_account(back_up):
-    client = _mock_client(
-        _pulled(_project("A", error=BOOM), _project("B", error=BOOM)),
-        retries=(OSError(errno.ENOSPC, "No space left on device"),),
-    )
+@pytest.mark.parametrize(
+    "error",
+    [
+        *(
+            OSError(code, "disk")
+            for code in (
+                errno.ENOSPC,
+                errno.EDQUOT,
+                errno.EROFS,
+                errno.EIO,
+                errno.EMFILE,
+                errno.ENFILE,
+                errno.EACCES,
+                errno.ENAMETOOLONG,
+            )
+        ),
+        MemoryError(),
+        AuthError("token expired"),
+        CloudflareChallengeError("blocked"),
+        ForbiddenError("no"),
+        ValueError("unreadable"),
+    ],
+    ids=repr,
+)
+def test_a_retry_stops_the_account_for_what_would_stop_the_client(back_up, error):
+    """Compared with claude-client's own rule, so that an upgrade can't leave this one behind."""
+    client = _mock_client(_pulled(_project("A", error=BOOM)), retries=(error,))
+
+    back_up(client)
+
+    assert client.conversations.pull_standalone.called is not stops_run(error)
+
+
+def _answered(code: int) -> HTTPError:
+    """claude.ai answered, with an error."""
+    return HTTPError(f"HTTP Error {code}", 0, status(code))
+
+
+@pytest.mark.parametrize("code", [404, 500])
+def test_a_retried_project_that_gets_an_error_answer_is_pulled_once(back_up, code):
+    client = _mock_client(_pulled(_project("A", error=BOOM)), retries=(_answered(code),))
 
     report = back_up(client)
 
-    assert report.failures == [
-        "personal: [Errno 28] No space left on device",
-        A_FAILED,
-        B_FAILED,
-    ]
-    client.conversations.pull_standalone.assert_not_called()
+    assert report.failures == [A_FAILED]
+    assert _retries(client).call_count == 1
+
+
+@pytest.mark.parametrize(
+    "error",
+    [DNSError("no such host"), Timeout("cut short", 28, status(200))],
+    ids=["no answer", "answer cut short"],
+)
+def test_a_retried_project_waits_for_a_network_error(back_up, error):
+    client = _mock_client(_pulled(_project("A", error=BOOM)), retries=(error, _repulled("A")))
+
+    assert back_up(client).ok
+    assert _retries(client).call_count == 2
+
+
+def test_an_account_wide_server_error_is_still_tried_again(back_up):
+    client = _mock_client(_answered(502), _pulled(_project("A")))
+
+    assert back_up(client).ok
+    assert client.projects.pull_all.call_count == 2
 
 
 def test_a_refused_project_does_not_stop_the_other_retries(back_up):

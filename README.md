@@ -112,7 +112,8 @@ CLAUDE_BACKUP_DIR=/home/guido/claude-backup
 ```
 
 One `CLAUDE_BACKUP_TOKEN_<SLUG>` per account to back up — add or remove accounts by
-adding/removing env vars, no code changes needed. Tokens expire after some weeks; when
+adding/removing env vars, no code changes needed. `<SLUG>` can't be `docs`, `files`, `memory` or
+`conversations`: a run with one of those saves nothing and says how to rename it. Tokens expire after some weeks; when
 they do, the backup run fails loudly (see below) and you re-paste fresh tokens here.
 
 Currently only the personal account is backed up — the work token is deliberately left
@@ -178,9 +179,11 @@ git: `git -C "${CLAUDE_BACKUP_DIR:?}" log -p -- <path of the chat>`.
 A transient network error (DNS not resolving, connection refused, timeout — e.g. the
 nightly timer firing right as the machine wakes up, before Wi-Fi has actually come up) is
 retried with exponential backoff (4 attempts, starting at 5s) before being counted as a
-failure, when it would stop the whole account. One that only costs an item isn't retried until
-the next run. Neither is an expired/invalid session token: no amount of waiting fixes that. Of
-an account's retried projects, only the first waits like that; the others are tried once.
+failure, when it would stop the whole account: in the pull of all projects, of the standalone
+chats or of the memory files, where an HTTP error answer is retried the same way. One that only
+costs an item isn't retried until the next run. Neither is an expired/invalid session token: no
+amount of waiting fixes that. Of an account's retried projects, only the first waits like that,
+and only for a network error: an error answer, like a 404 or a 500, gets one attempt.
 
 ### What counts as a backup folder
 
@@ -203,7 +206,8 @@ git -C "${CLAUDE_BACKUP_DIR:?}" checkout -- '*/.claude-pull*'
 
 A run that is killed can leave a half written file behind (`.claude-pull.part` or
 `.claude-pull-manifest.json.tmp`). The next run that may commit deletes them before it pulls, so
-they don't get into the history, and logs how many. A run with `--out` leaves them.
+they don't get into the history, and logs how many. A run with `--no-commit` or `--out` leaves
+them.
 
 ### Skipped organizations
 
@@ -360,8 +364,8 @@ ignores the machine's global and system settings and ignore files: a global igno
 can't leave a project called "Build" out, line endings are stored as they are on disk, commits
 aren't signed and global hooks don't run. (A git older than 2.32 still reads the global file, but
 ignores its signing, ignore file and attributes file settings.) The backup folder's own
-`.git/config`, hooks and `info/exclude` still apply, apart from those three settings. Two things
-still come from the machine:
+`.git/config`, hooks and `info/exclude` still apply, apart from those three settings, and so do
+`.gitignore` and `.gitattributes` files inside it. Two things still come from the machine:
 
 - who the commits are by (`user.*`, `author.*`, `committer.*`, also through `includeIf`);
 - everything the push to the mirror uses, like `safe.directory` or credentials.
