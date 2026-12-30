@@ -8,6 +8,7 @@ something is missing, and did a failure reach the user, once.
 import logging
 import os
 import re
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -512,6 +513,14 @@ def test_a_night_without_tokens_notifies_and_leaves_nothing_behind(
     assert list(tmp_path.iterdir()) == []
 
 
+def test_a_backup_folder_that_cannot_be_used_notifies(new_unit_night, out, notified):
+    out.write_text("a file, not a folder")
+
+    assert new_unit_night() == FAILED_AND_NOTIFIED
+
+    assert "backup folder" in notified()[0]
+
+
 def test_a_notification_that_did_not_get_through_is_not_taken_as_shown(
     server, out, notified, monkeypatch, caplog
 ):
@@ -534,3 +543,62 @@ def test_a_crash_notifies_once(new_unit_night, notified, monkeypatch):
     assert new_unit_night() == 1
 
     assert len(notified()) == 1
+
+
+# ----------------------------------------------------------------------- two runs at once
+
+
+@pytest.mark.parametrize("second", list(Commit))
+def test_a_run_stops_if_another_one_is_working_on_the_same_folder(
+    new_unit_night, server, out, notified, monkeypatch, second
+):
+    pull = backup.backup_account
+    codes: list[int] = []
+
+    def pull_with_company(*args, **kwargs):
+        if not codes:
+            codes.append(0)  # the second run must not start a third
+            before = len(server.requested)
+            codes[0] = backup.run_backup(commit=second)
+            assert len(server.requested) == before
+            assert list(out.iterdir()) == []
+        return pull(*args, **kwargs)
+
+    monkeypatch.setattr(backup, "backup_account", pull_with_company)
+
+    assert new_unit_night() == 0
+
+    assert codes == [FAILED_AND_NOTIFIED]
+    [message] = notified()
+    assert "another backup is running" in message
+    _assert_history(out, GOOD)
+    assert CHAT_MD in committed(out)
+
+
+def test_a_killed_run_never_blocks_the_next_one(new_unit_night, out):
+    """Not even while something it started, like a stuck push, is still alive."""
+    code = """
+import subprocess, sys, time
+from pathlib import Path
+from claude_web_backup.backup import _lock
+held = _lock(Path(sys.argv[1]))
+child = subprocess.Popen(["sleep", "30"], stdout=subprocess.DEVNULL)
+print(child.pid, flush=True)
+time.sleep(30)
+"""
+    run = subprocess.Popen(
+        [sys.executable, "-c", code, str(out)], stdout=subprocess.PIPE, text=True
+    )
+    child = int(run.stdout.readline())
+    try:
+        assert new_unit_night() == FAILED_AND_NOTIFIED  # it does hold the lock
+
+        run.kill()
+        run.wait()
+        os.kill(child, 0)  # still alive
+
+        assert new_unit_night() == 0
+    finally:
+        run.kill()
+        os.kill(child, signal.SIGKILL)
+        run.stdout.close()

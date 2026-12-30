@@ -39,6 +39,7 @@ speak for the runs that never got that far.
 """
 
 import argparse
+import fcntl
 import json
 import os
 import shutil
@@ -684,7 +685,40 @@ def _failures_of_run(
         return [failure]
 
     out_dir = Path(out_dir or _default_out_dir())
-    return _pull_and_commit(accounts, out_dir, prune=prune, reconcile=reconcile, commit=commit)
+    try:
+        lock = _lock(out_dir)
+    except BlockingIOError:
+        failure = (
+            "another backup is running on the same folder, so this one stopped without saving "
+            "anything. Run it again when the other one ends."
+        )
+        logger.error("%s: %s", out_dir, failure)
+        return [failure]
+    except OSError as exc:
+        logger.error("Can't use the backup folder: %s", exc)
+        return [f"can't use the backup folder: {exc.strerror}"]
+    try:
+        return _pull_and_commit(accounts, out_dir, prune=prune, reconcile=reconcile, commit=commit)
+    finally:
+        os.close(lock)
+
+
+def _lock(out_dir: Path) -> int:
+    """Make sure no other run works on `out_dir` until the returned descriptor is closed.
+
+    Two at once can save one chat's text under another's name. Raises BlockingIOError if there is
+    another. The lock is on the folder itself, so it leaves no file behind, and it's the kernel's:
+    it ends with this process, however that happens. What this process starts doesn't inherit
+    the descriptor, so a push that is stuck can't keep it.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    folder = os.open(out_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(folder)
+        raise
+    return folder
 
 
 def _pull_and_commit(
