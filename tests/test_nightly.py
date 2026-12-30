@@ -27,6 +27,19 @@ FAILED_AND_NOTIFIED = 80
 P = "p1"
 CHAT, CHAT_MD = "chat-1", "personal/project/conversations/plans-chat-1.md"
 GOOD = r"backup [^ ]+"
+ORG_2 = "org-2"
+# Where the client notes which organization everything in a folder came from.
+ORG_RECORDS = {
+    "personal/.claude-pull-orgs.json",
+    "personal/conversations/.claude-pull-orgs.json",
+}
+ORG_2_FILES = {
+    "personal/second/project.md",
+    "personal/second/docs/other.md",
+    "personal/second/conversations/work-chat-2.md",
+    "personal/conversations/there-there-1.md",
+    "personal/memory/org-2/profile.md",
+}
 
 
 def _partial(failures: int) -> str:
@@ -42,7 +55,7 @@ def server():
     fake.add_file(P, "file-1", "report.pdf")
     fake.add_chat(CHAT, "plans", project=P)
     fake.add_chat("alone-1", "alone")
-    fake.memory["/profile.md"] = ("v1", "profile")
+    fake.add_memory("/profile.md", "profile")
     with fake.serve():
         yield fake
 
@@ -54,6 +67,17 @@ def out(tmp_path, monkeypatch) -> Path:
     monkeypatch.setenv("CLAUDE_BACKUP_TOKEN_PERSONAL", "synthetic-token")
     monkeypatch.setattr(backup.time, "sleep", lambda _seconds: None)
     return out
+
+
+@pytest.fixture
+def second_org(server):
+    """A second organization, with something of everything a backup keeps."""
+    server.orgs[ORG_2] = ["chat"]
+    server.add_project("p2", "Second", org=ORG_2)
+    server.add_doc("p2", "doc-2", "other.md", content="other")
+    server.add_chat("chat-2", "work", project="p2", org=ORG_2)
+    server.add_chat("there-1", "there", org=ORG_2)
+    server.add_memory("/profile.md", "profile", org=ORG_2)
 
 
 def _unit_settings() -> dict[str, str]:
@@ -546,3 +570,117 @@ time.sleep(30)
         run.kill()
         os.kill(child, signal.SIGKILL)
         run.stdout.close()
+
+
+# --------------------------------------------------- incomplete answers and organizations
+
+
+def _asked_for_chat(server: FakeClaude) -> bool:
+    return any(f"/chat_conversations/{CHAT}?" in url for url in server.requested)
+
+
+def test_a_night_commits_which_organization_everything_came_from(night, out, notified):
+    assert night() == 0
+    assert committed(out) >= ORG_RECORDS
+
+    assert night() == 0
+
+    _assert_history(out, GOOD, GOOD)
+    assert git(out, "diff", "--name-only", "HEAD~1", "HEAD") == ""
+    assert notified() == []
+
+
+def test_a_chat_without_its_messages_fails_the_night_and_keeps_the_old_copy(
+    night, server, out, notified
+):
+    night()
+    old = (out / CHAT_MD).read_text()
+    server.add_chat(CHAT, "plans", project=P, updated_at="t2")
+    del server.conversations[CHAT]["chat_messages"]
+
+    assert night() == FAILED_AND_NOTIFIED
+
+    assert (out / CHAT_MD).read_text() == old
+    [message] = notified()
+    assert message.splitlines() == [
+        "1 failure(s):",
+        f"personal/project: conversation plans-chat-1.md [{CHAT}]: malformed (ValueError)",
+    ]
+
+
+def test_a_chat_with_a_part_missing_is_saved_marked_and_asked_for_until_it_is_whole(
+    night, server, out, notified
+):
+    parts = server.conversations[CHAT]["chat_messages"][0]["content"]
+    parts.append({"type": "text"})  # a text block without its text
+
+    for _night in range(2):
+        server.requested.clear()
+        assert night() == 0
+        assert _asked_for_chat(server)
+        assert '[Not shown: block of type "text"]' in git(out, "show", f"HEAD:{CHAT_MD}")
+    assert notified() == []
+
+    parts[1]["text"] = "the rest"
+    night()
+    assert "the rest" in git(out, "show", f"HEAD:{CHAT_MD}")
+    server.requested.clear()
+    night()
+    assert not _asked_for_chat(server)
+
+
+@pytest.mark.parametrize(
+    ("capabilities", "reason"),
+    [(None, "malformed (capabilities)"), (["api"], "listing gone (no chat)")],
+    ids=["no capabilities", "no chat any more"],
+)
+def test_a_skipped_organization_is_one_failure_every_night_and_loses_nothing(
+    night, server, second_org, out, notified, monkeypatch, capabilities, reason
+):
+    monkeypatch.setenv("CLAUDE_BACKUP_PRUNE", "1")
+    night()
+    server.orgs[ORG_2] = capabilities
+    del server.conversations["alone-1"]  # deleted on the web, in the organization that is fine
+
+    for _night in range(2):
+        assert night() == FAILED_AND_NOTIFIED
+        assert notified()[-1].splitlines() == [
+            "1 failure(s):",
+            f"personal: organization {ORG_2}: {reason}",
+        ]
+
+    assert committed(out) >= ORG_2_FILES
+    assert "personal/conversations/alone-alone-1.md" not in committed(out)
+
+
+def test_the_only_organization_without_capabilities_changes_nothing(
+    night, server, out, notified, monkeypatch
+):
+    monkeypatch.setenv("CLAUDE_BACKUP_PRUNE", "1")
+    night()
+    before = committed(out)
+    server.orgs["org-1"] = None
+
+    assert night() == FAILED_AND_NOTIFIED
+
+    assert committed(out) == before
+    assert git(out, "status", "--porcelain") == ""
+    assert "no organization with chats" in notified()[0]
+
+
+def test_an_organization_that_only_the_projects_remember_is_still_reported(
+    night, server, second_org, out, notified
+):
+    """The first night never got to note it for the chats, and it has no memory files."""
+    del server.memory[ORG_2, "/profile.md"]
+    server.faults["/chat_conversations?"] = status(500)  # the standalone listing
+    assert night() == FAILED_AND_NOTIFIED
+    server.faults.clear()
+    server.orgs[ORG_2] = ["api"]
+
+    for _night in range(2):
+        assert night() == FAILED_AND_NOTIFIED
+        assert notified()[-1].splitlines() == [
+            "1 failure(s):",
+            f"personal: organization {ORG_2}: listing gone (no chat)",
+        ]
