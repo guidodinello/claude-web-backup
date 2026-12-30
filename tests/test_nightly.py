@@ -2,23 +2,27 @@
 the real commit script in a real git repo.
 
 What matters each morning: is what was saved in the history, does the history say when
-something is missing, and did a failure reach the user.
+something is missing, and did a failure reach the user, once.
 """
 
 import logging
+import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 from curl_cffi.requests.exceptions import DNSError, Timeout
 
 from claude_web_backup import backup
+from claude_web_backup.backup import Commit
 
 from .fake_claude import DEAD_TOKEN, HTML_PAGE, PDF_BYTES, FakeClaude, image, status
-from .git_repo import SCRIPT, committed, fake_checkout, git, subjects
+from .git_repo import SCRIPT, block_commits, break_pushes, committed, fake_checkout, git, subjects
 
 SYSTEMD_UNIT = SCRIPT.parent.parent / "systemd" / "claude-backup.service"
+FAILED_AND_NOTIFIED = 80
 P = "p1"
 CHAT, CHAT_MD = "chat-1", "personal/project/conversations/plans-chat-1.md"
 GOOD = r"backup [^ ]+"
@@ -51,24 +55,57 @@ def out(tmp_path, monkeypatch) -> Path:
     return out
 
 
-@pytest.fixture
-def notified(monkeypatch) -> list[str]:
-    messages: list[str] = []
-    monkeypatch.setattr(backup, "_notify", messages.append)
-    return messages
+def _unit_settings() -> dict[str, str]:
+    """The [Service] section of the unit."""
+    lines = SYSTEMD_UNIT.read_text().partition("[Service]")[2].splitlines()
+    return dict(line.split("=", 1) for line in lines if "=" in line and line[0] != "#")
+
+
+def _claude_backup(monkeypatch, *args: str) -> int:
+    """The command as installed. Returns its exit code."""
+    monkeypatch.setattr(sys, "argv", ["claude-backup", *args])
+    with pytest.raises(SystemExit) as exit_info:
+        backup.main()
+    return exit_info.value.code
 
 
 @pytest.fixture
-def night(server, out, notified):
-    """Runs one night like the unit does: ExecStartPost only follows an exit 0."""
+def new_unit_night(server, out, monkeypatch):
+    """One night under the unit in this checkout: its ExecStart, then its ExecStopPost."""
+    unit = _unit_settings()
+    args = unit["ExecStart"].partition("uv run claude-backup")[2].split()
+    stop_post = SCRIPT.parent / Path(unit["ExecStopPost"]).name
 
-    def run(**options: bool) -> int:
-        code = backup.run_backup(commit=True, **options)
-        if code == 0:
-            subprocess.run([str(SCRIPT)], check=True)
+    def run() -> int:
+        code = _claude_backup(monkeypatch, *args)
+        result = {"SERVICE_RESULT": "exit-code" if code else "success", "EXIT_STATUS": str(code)}
+        subprocess.run([str(stop_post)], env={**os.environ, **result}, check=True)
         return code
 
     return run
+
+
+@pytest.fixture
+def old_unit_night(server, out, monkeypatch):
+    """One night under the unit as it was before `--commit`, which systemd keeps using until a
+    daemon-reload: no arguments, and an ExecStartPost that only follows an exit 0."""
+
+    def run() -> int:
+        return _claude_backup(monkeypatch) or subprocess.run([str(SCRIPT)]).returncode
+
+    return run
+
+
+@pytest.fixture(params=["old_unit_night", "new_unit_night"])
+def night(request):
+    """One night. A good or a failed one must end the same under either unit."""
+    return request.getfixturevalue(request.param)
+
+
+@pytest.fixture
+def reconcile(server, out, monkeypatch):
+    """By hand: no unit ever runs this."""
+    return lambda: _claude_backup(monkeypatch, "--reconcile")
 
 
 def _assert_history(out: Path, *patterns: str) -> None:
@@ -78,15 +115,20 @@ def _assert_history(out: Path, *patterns: str) -> None:
         assert re.fullmatch(pattern, subject), subject
 
 
-def test_the_unit_still_commits_a_good_run_with_the_script_and_no_arguments():
-    """`night` copies this. If the unit changes, so must the copy."""
-    lines = SYSTEMD_UNIT.read_text().splitlines()
+def test_the_unit_only_runs_what_the_nights_here_run():
+    unit = _unit_settings()
 
-    commands = [line for line in lines if line.startswith("Exec")]
+    assert [key for key in unit if key.startswith("Exec")] == ["ExecStart", "ExecStopPost"]
+    assert unit["ExecStart"].endswith("uv run claude-backup --commit")
+    assert os.access(SCRIPT.parent / Path(unit["ExecStopPost"]).name, os.X_OK)
 
-    assert len(commands) == 2
-    assert commands[0].endswith("uv run claude-backup")
-    assert re.fullmatch(r"ExecStartPost=\S+/scripts/commit-backup\.sh", commands[1])
+
+def test_the_unit_starts_without_its_env_file_and_never_runs_forever():
+    """Without the file, Python starts anyway and says that no account is configured."""
+    unit = _unit_settings()
+
+    assert unit["EnvironmentFile"].startswith("-/")
+    assert unit["TimeoutStartSec"] == "6h"  # a oneshot has no limit by default
 
 
 def test_a_good_night_is_committed_and_quiet(night, out, notified):
@@ -101,7 +143,7 @@ def test_a_good_night_is_committed_and_quiet(night, out, notified):
         "personal/conversations/alone-alone-1.md",
         "personal/memory/org-1/profile.md",
     } <= committed(out)
-    assert notified == []
+    assert notified() == []
 
 
 # What fails -> how the failure is named. Everything else must still be saved.
@@ -125,12 +167,12 @@ def test_one_failed_item_fails_the_night_but_the_rest_is_committed(
     fragment, fault, label = ONE_FAILURE[what]
     server.faults[fragment] = fault
 
-    assert night() == 1
+    assert night() == FAILED_AND_NOTIFIED
 
     _assert_history(out, _partial(1))
     assert "personal/project/docs/notes.md" in committed(out)
     assert git(out, "status", "--porcelain") == ""
-    [message] = notified
+    [message] = notified()
     header, failure = message.splitlines()
     assert header == "1 failure(s):"
     assert failure.startswith(label)
@@ -140,10 +182,10 @@ def test_one_failed_item_fails_the_night_but_the_rest_is_committed(
 def test_a_doc_without_content_fails_the_night(night, server, out, notified):
     server.add_doc(P, "doc-2", "empty.md")
 
-    assert night() == 1
+    assert night() == FAILED_AND_NOTIFIED
 
     _assert_history(out, _partial(1))
-    assert "doc empty.md [doc-2]: content missing" in notified[0]
+    assert "doc empty.md [doc-2]: content missing" in notified()[0]
 
 
 @pytest.mark.parametrize("project", [P, None], ids=["in a project", "standalone"])
@@ -151,11 +193,11 @@ def test_an_answer_that_is_not_an_image_is_one_failure(night, server, out, notif
     server.add_chat("pic-1", "pic", project=project, files=[image("img-1")])
     server.faults["/files/img-1/preview"] = HTML_PAGE
 
-    assert night() == 1
+    assert night() == FAILED_AND_NOTIFIED
 
     _assert_history(out, _partial(1))
-    assert len(notified[0].splitlines()) == 2
-    assert "image" in notified[0]
+    assert len(notified()[0].splitlines()) == 2
+    assert "image" in notified()[0]
     assert any(name.endswith("/pic-pic-1.md") for name in committed(out))
 
 
@@ -177,27 +219,27 @@ def test_the_night_after_a_failure_is_a_good_one_if_it_recovers(night, server, o
 def test_a_night_that_saved_nothing_leaves_no_snapshot(night, server, out, notified, fault):
     server.faults["/api/"] = fault
 
-    assert night() == 1
+    assert night() == FAILED_AND_NOTIFIED
     assert subjects(out) == []
 
     server.faults.clear()
     night()
     server.faults["/api/"] = fault
 
-    assert night() == 1
+    assert night() == FAILED_AND_NOTIFIED
     _assert_history(out, GOOD)
-    assert len(notified) == 2
+    assert len(notified()) == 2
 
 
 def test_what_was_saved_before_the_token_died_is_committed(night, server, out, notified):
     server.add_project("p2", "Second")
     server.token_dies_at = "/projects/p2"
 
-    assert night() == 1
+    assert night() == FAILED_AND_NOTIFIED
 
     _assert_history(out, _partial(1))
     assert CHAT_MD in committed(out)
-    assert len(notified) == 1
+    assert len(notified()) == 1
 
 
 def test_project_files_without_a_download_never_fail_or_notify(
@@ -214,7 +256,7 @@ def test_project_files_without_a_download_never_fail_or_notify(
         assert "1 item(s)" in summaries[0].getMessage()
 
     _assert_history(out, GOOD, GOOD)
-    assert notified == []
+    assert notified() == []
 
 
 def _orphans(out: Path) -> tuple[Path, Path]:
@@ -226,23 +268,23 @@ def _orphans(out: Path) -> tuple[Path, Path]:
     return doc, file
 
 
-def test_reconcile_is_skipped_when_one_item_was_not_saved(night, server, out):
-    night()
+def test_reconcile_is_skipped_when_one_item_was_not_saved(new_unit_night, reconcile, server, out):
+    new_unit_night()
     doc, file = _orphans(out)
     server.add_chat("chat-2", "new", project=P)
     server.faults["/chat-2?"] = status(500)
 
-    assert night(prune=True, reconcile=True) == 1
+    assert reconcile() == FAILED_AND_NOTIFIED
 
     assert doc.exists()
     assert file.exists()
 
 
-def test_reconcile_after_a_good_night_leaves_project_files_alone(night, out):
-    night()
+def test_reconcile_after_a_good_night_leaves_project_files_alone(new_unit_night, reconcile, out):
+    new_unit_night()
     doc, file = _orphans(out)
 
-    assert night(prune=True, reconcile=True) == 0
+    assert reconcile() == 0
 
     assert not doc.exists()
     assert file.exists()
@@ -250,22 +292,24 @@ def test_reconcile_after_a_good_night_leaves_project_files_alone(night, out):
     assert (out / "personal/project/files/index.md").exists()
 
 
-def test_a_sweep_that_cannot_delete_fails_the_run(night, out, notified, monkeypatch):
+def test_a_sweep_that_cannot_delete_fails_the_run(
+    new_unit_night, reconcile, out, notified, monkeypatch
+):
     def refuse(*_args):
         raise PermissionError(13, "Permission denied")
 
     monkeypatch.setattr(backup, "_reconcile_account", refuse)
 
-    assert night(prune=True, reconcile=True) == 1
+    assert reconcile() == FAILED_AND_NOTIFIED
 
-    assert "personal: reconcile failed" in notified[0]
+    assert "personal: reconcile failed" in notified()[0]
 
 
 def test_a_failed_reconcile_run_leaves_its_deletions_to_be_inspected(
-    night, server, out, monkeypatch
+    new_unit_night, reconcile, server, out, monkeypatch
 ):
     """One account is swept while another fails."""
-    night()
+    new_unit_night()
     doc, _file = _orphans(out)
     subprocess.run([str(SCRIPT)], check=True)
     monkeypatch.setenv("CLAUDE_BACKUP_TOKEN_WORK", "synthetic-token-2")
@@ -278,16 +322,17 @@ def test_a_failed_reconcile_run_leaves_its_deletions_to_be_inspected(
 
     monkeypatch.setattr(backup, "backup_account", fail_work)
 
-    assert night(prune=True, reconcile=True) == 1
+    assert reconcile() == FAILED_AND_NOTIFIED
 
     assert not doc.exists()
     _assert_history(out, GOOD, GOOD)
     assert git(out, "status", "--porcelain") == " D personal/project/docs/orphan.md\n"
 
 
+@pytest.mark.parametrize("commit", [Commit.IF_FAILED, Commit.ALWAYS])
 @pytest.mark.parametrize("blank", ["", "  "])
 def test_a_blank_backup_folder_never_commits_the_checkout(
-    server, notified, tmp_path, monkeypatch, blank
+    server, tmp_path, monkeypatch, blank, commit
 ):
     """The unit runs in the checkout of a public repo, and a blank path means "here"."""
     checkout = tmp_path / "checkout"
@@ -298,35 +343,194 @@ def test_a_blank_backup_folder_never_commits_the_checkout(
     monkeypatch.chdir(checkout)
     server.faults[f"/{CHAT}?"] = status(500)
 
-    assert backup.run_backup(commit=True) == 1
+    assert backup.run_backup(commit=commit) == FAILED_AND_NOTIFIED
 
     assert subjects(checkout) == ["source"]
     assert not (checkout / "personal").exists()
     _assert_history(checkout / "claude-backup", _partial(1))
 
 
-def test_a_failed_run_without_commit_leaves_the_files_uncommitted(server, out, notified):
+def test_a_failed_run_without_commit_leaves_the_files_uncommitted(server, out, monkeypatch):
     server.faults[f"/{CHAT}?"] = status(500)
 
-    assert backup.run_backup(commit=False) == 1
+    assert _claude_backup(monkeypatch, "--no-commit") == FAILED_AND_NOTIFIED
 
     assert (out / "personal/project/project.md").exists()
     assert not (out / ".git").exists()
 
 
-def test_a_good_run_leaves_the_commit_to_the_unit(server, out):
-    assert backup.run_backup(commit=True) == 0
+def test_a_good_manual_run_does_not_commit(server, out, monkeypatch):
+    assert _claude_backup(monkeypatch) == 0
 
     assert not (out / ".git").exists()
 
 
-def test_a_commit_that_cannot_run_hides_neither_the_exit_code_nor_the_notification(
+# ------------------------------------------------------------- the snapshot wasn't made
+
+
+@pytest.fixture
+def mirror(tmp_path, monkeypatch) -> Path:
+    mirror = tmp_path / "mirror.git"
+    subprocess.run(["git", "init", "--quiet", "--bare", str(mirror)], check=True)
+    monkeypatch.setenv("CLAUDE_BACKUP_MIRROR", str(mirror))
+    return mirror
+
+
+def _assert_says_nothing_of_the_disk(message: str, out: Path) -> None:
+    """Git's own words can hold a file name, which is a chat's title."""
+    for private in ("fatal", ".git", "plans", str(out)):
+        assert private not in message
+
+
+def test_a_failed_commit_after_a_good_pull_fails_the_night(new_unit_night, out, notified):
+    new_unit_night()
+    block_commits(out)
+
+    assert new_unit_night() == FAILED_AND_NOTIFIED
+
+    _assert_history(out, GOOD)
+    [message] = notified()
+    assert message.startswith("1 failure(s):\nsnapshot: ")
+    _assert_says_nothing_of_the_disk(message, out)
+
+
+def test_a_failed_push_after_a_good_pull_fails_the_night(new_unit_night, out, mirror, notified):
+    break_pushes(mirror)
+
+    assert new_unit_night() == FAILED_AND_NOTIFIED
+
+    _assert_history(out, GOOD)
+    [message] = notified()
+    assert message.startswith("1 failure(s):\nmirror: ")
+    _assert_says_nothing_of_the_disk(message, out)
+
+
+def test_a_push_that_hangs_ends_and_fails_the_night(
+    new_unit_night, out, mirror, notified, monkeypatch
+):
+    monkeypatch.setenv("CLAUDE_BACKUP_PUSH_TIMEOUT", "1s")
+    break_pushes(mirror, "sleep 20")
+
+    assert new_unit_night() == FAILED_AND_NOTIFIED
+
+    _assert_history(out, GOOD)
+    assert "mirror: " in notified()[0]
+
+
+@pytest.mark.parametrize("step", ["commit", "push"])
+def test_the_old_unit_fails_too_if_the_snapshot_was_not_made(old_unit_night, out, mirror, step):
+    """Its ExecStartPost can't notify, but the service is no longer green."""
+    old_unit_night()
+    block_commits(out) if step == "commit" else break_pushes(mirror)
+
+    assert old_unit_night() != 0
+
+
+def test_a_failed_commit_and_push_after_a_failed_pull_are_in_the_same_notification(
+    night, server, out, mirror, notified
+):
+    break_pushes(mirror)
+    night()  # so the mirror misses a snapshot
+    block_commits(out)
+    server.add_chat("new-1", "new")  # so there is something to commit
+    server.add_chat("chat-2", "other")
+    server.faults["/chat-2?"] = status(500)
+
+    assert night() == FAILED_AND_NOTIFIED
+
+    message = notified()[-1]
+    header, *failures = message.splitlines()
+    assert header == "3 failure(s):"
+    assert [failure.partition(":")[0] for failure in failures] == [
+        "snapshot",
+        "mirror",
+        "personal/conversations",
+    ]
+
+
+def test_a_failed_commit_is_not_cut_from_a_long_notification(night, server, out, notified):
+    night()
+    block_commits(out)
+    for i in range(12):
+        server.add_chat(f"bad-{i}", "bad")
+    server.add_chat("new-1", "new")
+    server.faults["/bad-"] = status(500)
+
+    assert night() == FAILED_AND_NOTIFIED
+
+    [message] = notified()
+    assert message.startswith("13 failure(s):\nsnapshot: ")
+    assert message.endswith("and 3 more, see the log")
+
+
+def test_an_unplugged_mirror_is_a_good_night(night, out, tmp_path, notified, monkeypatch):
+    monkeypatch.setenv("CLAUDE_BACKUP_MIRROR", str(tmp_path / "unplugged/mirror.git"))
+
+    assert night() == 0
+
+    _assert_history(out, GOOD)
+    assert notified() == []
+
+
+def test_a_first_night_that_saves_nothing_is_one_failure(night, server, out, mirror, notified):
+    server.faults["/api/"] = DEAD_TOKEN
+
+    assert night() == FAILED_AND_NOTIFIED
+
+    assert subjects(out) == []
+    assert notified()[0].startswith("1 failure(s):\npersonal: ")
+
+
+@pytest.mark.parametrize(
+    "script", [Path("/nonexistent/commit-backup.sh"), Path("/usr/bin/false")], ids=lambda p: p.name
+)
+def test_a_commit_script_that_cannot_run_fails_the_night(
+    server, out, notified, monkeypatch, script
+):
+    monkeypatch.setattr(backup, "_COMMIT_SCRIPT", script)
+
+    assert _claude_backup(monkeypatch, "--commit") == FAILED_AND_NOTIFIED
+
+    assert notified()[0].startswith("1 failure(s):\nsnapshot: ")
+
+
+# ------------------------------------------------------------- nothing could even start
+
+
+def test_a_night_without_tokens_notifies_and_leaves_nothing_behind(
+    new_unit_night, notified, tmp_path, monkeypatch
+):
+    """Without the unit's env file there is no backup folder either, only the default one."""
+    monkeypatch.delenv("CLAUDE_BACKUP_TOKEN_PERSONAL")
+    monkeypatch.delenv("CLAUDE_BACKUP_DIR")
+    monkeypatch.chdir(tmp_path)
+
+    assert new_unit_night() == FAILED_AND_NOTIFIED
+
+    [message] = notified()
+    assert "CLAUDE_BACKUP_TOKEN_" in message
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_notification_that_did_not_get_through_is_not_taken_as_shown(
     server, out, notified, monkeypatch, caplog
 ):
+    """The exit code leaves it to the unit's ExecStopPost to try again."""
     server.faults[f"/{CHAT}?"] = status(500)
-    monkeypatch.setattr(backup, "_COMMIT_SCRIPT", Path("/nonexistent/commit-backup.sh"))
+    monkeypatch.setenv("FAKE_NOTIFY_SEND_FAILS", "1")
 
-    assert backup.run_backup(commit=True) == 1
+    assert _claude_backup(monkeypatch, "--commit") == 1
 
-    assert len(notified) == 1
-    assert "Could not run" in caplog.text
+    assert notified() == []
+    assert "notification" in caplog.text
+
+
+def test_a_crash_notifies_once(new_unit_night, notified, monkeypatch):
+    def crash(*_args, **_kwargs):
+        sys.exit(1)  # what the interpreter does after an unexpected error
+
+    monkeypatch.setattr(backup, "run_backup", crash)
+
+    assert new_unit_night() == 1
+
+    assert len(notified()) == 1

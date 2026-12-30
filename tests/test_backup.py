@@ -30,6 +30,7 @@ from curl_cffi.requests.exceptions import DNSError, RequestException
 from claude_web_backup.backup import (
     Account,
     BackupReport,
+    Commit,
     _env_flag,
     _notify,
     _reconcile_account,
@@ -40,6 +41,7 @@ from claude_web_backup.backup import (
 )
 
 TOKEN = "sk-ant-sid01-test"
+FAILED_AND_NOTIFIED = 80
 
 
 def _write_manifest(directory, filenames: list[str]) -> None:
@@ -510,7 +512,7 @@ def test_reconcile_never_removes_the_memory_dir(tmp_path):
 def test_run_backup_no_accounts_is_an_error(mock_accounts):
     mock_accounts.return_value = []
 
-    assert run_backup() == 1
+    assert run_backup() == FAILED_AND_NOTIFIED
 
 
 @patch("claude_web_backup.backup._notify")
@@ -529,7 +531,7 @@ def test_run_backup_returns_zero_when_all_succeed(
 @patch("claude_web_backup.backup._notify")
 @patch("claude_web_backup.backup.load_accounts")
 @patch("claude_web_backup.backup.backup_account")
-def test_run_backup_returns_one_when_any_failure(
+def test_run_backup_fails_and_notifies_when_any_failure(
     mock_backup_account, mock_accounts, mock_notify, tmp_path
 ):
     mock_accounts.return_value = [Account(slug="personal", token=TOKEN)]
@@ -537,7 +539,7 @@ def test_run_backup_returns_one_when_any_failure(
         backed_up=["personal/A"], failures=["personal/B"]
     )
 
-    assert run_backup(tmp_path) == 1
+    assert run_backup(tmp_path) == FAILED_AND_NOTIFIED
     mock_notify.assert_called_once()
 
 
@@ -553,7 +555,7 @@ def test_run_backup_returns_one_when_any_failure(
 def test_notify_is_best_effort(mock_run, error):
     mock_run.side_effect = error
 
-    _notify("backup failed")  # must not raise
+    assert _notify("backup failed") is False  # and it doesn't raise
 
 
 @pytest.mark.parametrize(("count", "lines"), [(10, 11), (11, 12), (5000, 12)])
@@ -576,11 +578,18 @@ def test_a_long_list_of_failures_is_cut_in_the_notification_but_not_in_the_log(
 
 
 @pytest.mark.parametrize(
-    ("args", "commit"), [([], True), (["--no-commit"], False), (["--out", "elsewhere"], False)]
+    ("args", "commit"),
+    [
+        ([], Commit.IF_FAILED),
+        (["--commit"], Commit.ALWAYS),
+        (["--no-commit"], Commit.NEVER),
+        (["--out", "elsewhere"], Commit.NEVER),
+        (["--reconcile"], Commit.NEVER),
+    ],
 )
 @patch("claude_web_backup.backup.init_logging")
 @patch("claude_web_backup.backup.run_backup", return_value=1)
-def test_only_a_plain_run_may_commit_what_it_saved(
+def test_when_a_run_commits_what_it_saved(
     mock_run_backup, _mock_logging, monkeypatch, args, commit
 ):
     """--out is a one-off copy, which must not become a git repo."""
@@ -591,6 +600,21 @@ def test_only_a_plain_run_may_commit_what_it_saved(
 
     assert exit_info.value.code == 1
     assert mock_run_backup.call_args.kwargs["commit"] is commit
+
+
+@pytest.mark.parametrize("other", [["--no-commit"], ["--out", "elsewhere"], ["--reconcile"]])
+@patch("claude_web_backup.backup.init_logging")
+@patch("claude_web_backup.backup.run_backup")
+def test_commit_is_refused_with_an_option_that_never_commits(
+    mock_run_backup, _mock_logging, monkeypatch, other
+):
+    monkeypatch.setattr(sys, "argv", ["claude-backup", "--commit", *other])
+
+    with pytest.raises(SystemExit) as exit_info:
+        main()
+
+    assert exit_info.value.code == 2
+    mock_run_backup.assert_not_called()
 
 
 # ------------------------------------------------------------------------- prune
@@ -653,7 +677,7 @@ def test_run_backup_skips_reconcile_when_account_has_failures(
     mock_accounts.return_value = [Account(slug="personal", token=TOKEN)]
     mock_backup_account.return_value = BackupReport(failures=["personal: boom"])
 
-    assert run_backup(tmp_path, reconcile=True) == 1
+    assert run_backup(tmp_path, reconcile=True) == FAILED_AND_NOTIFIED
     mock_reconcile.assert_not_called()
 
 

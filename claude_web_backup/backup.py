@@ -28,13 +28,17 @@ none. Failures come from the client's ``not_saved`` lists, plus any error that s
 account. A failure also disables ``--reconcile`` for that run, since the manifests the sweep
 relies on may not reflect the web if the pull that wrote them was incomplete.
 
-What a failed run did save is still committed, by this module, with ``commit-backup.sh
---partial``. A good run is committed by the systemd unit, whose ``ExecStartPost`` only runs
-after exit 0, so the two never both commit.
+The snapshot (``scripts/commit-backup.sh``: a commit, and a push to the mirror if there is one)
+is part of the run: if it can't be made, the run failed. With pruning on, the git history is
+what makes a deletion recoverable. A failed run still commits what it did save, as partial. A
+good one commits with ``--commit``, which the systemd unit passes.
+
+Every failed run ends in one desktop notification. If this module showed it, the exit code is
+``80``, so the unit's ``ExecStopPost`` (``scripts/notify-unreported.sh``) knows it only has to
+speak for the runs that never got that far.
 """
 
 import argparse
-import contextlib
 import json
 import os
 import shutil
@@ -42,6 +46,7 @@ import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from enum import Enum, auto
 from pathlib import Path, PurePosixPath
 
 from claude_client import (
@@ -81,6 +86,23 @@ _COMMIT_SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "commit-ba
 # log always has the full list.
 _MAX_NOTIFIED_FAILURES = 10
 
+# What commit-backup.sh's exit codes mean, in our own words: git's can hold a file name, which
+# is a chat's title, so they stay in the log. Any other code is _SNAPSHOT_NOT_RUN.
+_COMMIT_FAILED = "snapshot: the commit failed, so tonight's changes are not in the history"
+_PUSH_FAILED = "mirror: the push failed or took too long, so the second copy is out of date"
+_SNAPSHOT_FAILURES = {
+    0: [],
+    3: [_COMMIT_FAILED],
+    4: [_PUSH_FAILED],
+    5: [_COMMIT_FAILED, _PUSH_FAILED],
+}
+_SNAPSHOT_NOT_RUN = "snapshot: commit-backup.sh could not run, so nothing was committed"
+
+_EXIT_FAILED = 1
+# Failed, and the user has seen why. notify-unreported.sh has the same number. Not 1 or 2: uv,
+# argparse and a crash of Python use those, and nobody has notified then.
+_EXIT_FAILED_AND_NOTIFIED = 80
+
 # --reconcile sweep: names claude-client's own manifest sidecar plus the one file it writes
 # unconditionally (project.md is tracked in no manifest). Never touched by the sweep.
 _MANIFEST_NAME = ".claude-pull-manifest.json"
@@ -115,6 +137,14 @@ _ATTACHMENTS_KEY = "attachments"
 _SAVED_STATUSES = frozenset({"created", "updated", "unchanged"})
 # How claude-client names a project's own file in its results.
 _PROJECT_FILE = "project.md"
+
+
+class Commit(Enum):
+    """When a run commits what it saved."""
+
+    NEVER = auto()
+    IF_FAILED = auto()
+    ALWAYS = auto()
 
 
 @dataclass
@@ -561,13 +591,19 @@ def _reconcile_account(account_dir: Path, backup_root: Path) -> list[str]:
     return removed
 
 
-def _notify(message: str) -> None:
-    """Best-effort desktop notification. No-op if notify-send is unavailable (e.g. headless)."""
+def _notify(message: str) -> bool:
+    """Show a desktop notification. False if it wasn't shown, e.g. without a desktop."""
     # SubprocessError covers TimeoutExpired: a hung notify-send (e.g. right after resume,
     # before the desktop session is responsive) must not crash the run. ValueError is a
     # message that can't be an argument (a null byte, half an emoji).
-    with contextlib.suppress(OSError, subprocess.SubprocessError, ValueError):
-        subprocess.run(["notify-send", "Claude backup failed", message], check=False, timeout=5)
+    command = ["notify-send", "Claude backup failed", message]
+    try:
+        subprocess.run(command, check=True, timeout=5)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        # Not `exc` itself: it can hold the whole message, which is already in the log.
+        logger.warning("Could not show the desktop notification: %s", type(exc).__name__)
+        return False
+    return True
 
 
 def _notification(failures: list[str]) -> str:
@@ -578,23 +614,25 @@ def _notification(failures: list[str]) -> str:
     return "\n".join(lines)
 
 
-def _commit_partial(out_dir: Path, failure_count: int) -> None:
-    """Commit what a failed run saved, saying it's partial. Best-effort, like the script.
+def _snapshot(out_dir: Path, failure_count: int) -> list[str]:
+    """Commit what the run saved and push it to the mirror. Returns what failed, if anything.
 
-    Whether anything was saved is read from git by the script, not from the reports: a token
-    that dies midway leaves files on disk and no report.
+    Whether a failed run saved anything is read from git by the script, not from the reports: a
+    token that dies midway leaves files on disk and no report.
     """
     env = {**os.environ, "CLAUDE_BACKUP_DIR": str(out_dir.resolve())}
-    command = [str(_COMMIT_SCRIPT), "--partial", f"{failure_count} failure(s)"]
-    logger.info("Committing what was saved as a partial snapshot, if anything changed.")
-    # No timeout: a first commit is large, and the script may also push it to the mirror.
+    command = [str(_COMMIT_SCRIPT)]
+    if failure_count:
+        command += ["--partial", f"{failure_count} failure(s)"]
+    # No timeout: a first commit is large. The script limits the push, and the unit the night.
     try:
-        done = subprocess.run(command, env=env, check=False)
+        code = subprocess.run(command, env=env, check=False).returncode
     except OSError as exc:
         logger.error("Could not run %s: %s", _COMMIT_SCRIPT, exc)
-        return
-    if done.returncode:
-        logger.error("%s exited with %d", _COMMIT_SCRIPT, done.returncode)
+        return [_SNAPSHOT_NOT_RUN]
+    if code:
+        logger.error("%s exited with %d", _COMMIT_SCRIPT, code)
+    return _SNAPSHOT_FAILURES.get(code, [_SNAPSHOT_NOT_RUN])
 
 
 def _reconcile_after(report: BackupReport, account: Account, out_dir: Path) -> None:
@@ -618,23 +656,41 @@ def run_backup(
     *,
     prune: bool = False,
     reconcile: bool = False,
-    commit: bool = False,
+    commit: Commit = Commit.NEVER,
 ) -> int:
     """Back up every configured account. Returns a process exit code.
 
-    With `commit`, a run that fails commits what it did save, unless it's a `reconcile` one:
-    what that deletes is meant to be inspected first. A good run never commits here: the
-    systemd unit does it, after exit 0.
+    Whatever fails ends here, in one notification: the pull, the snapshot, or what kept them
+    from starting.
     """
-    out_dir = Path(out_dir or _default_out_dir())
-    accounts = load_accounts()
+    failures = _failures_of_run(out_dir, prune=prune, reconcile=reconcile, commit=commit)
+    if not failures:
+        return 0
+    return _EXIT_FAILED_AND_NOTIFIED if _notify(_notification(failures)) else _EXIT_FAILED
 
+
+def _failures_of_run(
+    out_dir: str | Path | None, *, prune: bool, reconcile: bool, commit: Commit
+) -> list[str]:
+    """Do the whole run. Returns one line per failure, already logged."""
+    # Before touching the disk: without the unit's env file there are no tokens, but no
+    # CLAUDE_BACKUP_DIR either, and the default folder isn't where the backup is.
+    accounts = load_accounts()
     if not accounts:
-        logger.error(
+        failure = (
             "No accounts configured. Set CLAUDE_BACKUP_TOKEN_<SLUG> for each account to back up."
         )
-        return 1
+        logger.error(failure)
+        return [failure]
 
+    out_dir = Path(out_dir or _default_out_dir())
+    return _pull_and_commit(accounts, out_dir, prune=prune, reconcile=reconcile, commit=commit)
+
+
+def _pull_and_commit(
+    accounts: list[Account], out_dir: Path, *, prune: bool, reconcile: bool, commit: Commit
+) -> list[str]:
+    """Pull every account, then make the snapshot. Returns one line per failure, logged."""
     if prune:
         logger.info("Prune enabled: items removed on the web will be deleted locally.")
 
@@ -645,13 +701,20 @@ def run_backup(
             _reconcile_after(report, account, out_dir)
         reports.append(report)
 
-    failures = [failure for report in reports for failure in report.failures]
+    not_saved = [failure for report in reports for failure in report.failures]
+    if not_saved:
+        logger.error("%d failure(s) in the pull:\n%s", len(not_saved), "\n".join(not_saved))
+
+    not_committed: list[str] = []
+    if commit is Commit.ALWAYS or (commit is Commit.IF_FAILED and not_saved):
+        not_committed = _snapshot(out_dir, len(not_saved))
+        for failure in not_committed:
+            logger.error(failure)
+
+    # The snapshot goes first because a long notification is cut at the end.
+    failures = [*not_committed, *not_saved]
     if failures:
-        logger.error("Backup completed with %d failure(s):\n%s", len(failures), "\n".join(failures))
-        _notify(_notification(failures))
-        if commit and not reconcile:
-            _commit_partial(out_dir, len(failures))
-        return 1
+        return failures
 
     logger.info(
         "Backup complete: %d project(s), %d standalone conversation(s), %d memory file(s) "
@@ -664,7 +727,7 @@ def run_backup(
         if reconcile
         else "",
     )
-    return 0
+    return []
 
 
 def _default_out_dir() -> str:
@@ -706,12 +769,21 @@ def _build_parser() -> argparse.ArgumentParser:
             "Never commits, even if it fails, so there is a diff to inspect."
         ),
     )
-    parser.add_argument(
+    committing = parser.add_mutually_exclusive_group()
+    committing.add_argument(
+        "--commit",
+        action="store_true",
+        help=(
+            "Also commit a run without failures. The systemd unit passes it. Without it, only a "
+            "run with failures commits what it saved."
+        ),
+    )
+    committing.add_argument(
         "--no-commit",
         action="store_true",
         help=(
-            "Don't commit what was saved if the run fails, to inspect it first. A manual run "
-            "without failures never commits. Implied by --out and --reconcile."
+            "Don't commit what was saved if the run fails, to inspect it first. Implied by "
+            "--out and --reconcile."
         ),
     )
     return parser
@@ -719,10 +791,16 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     init_logging()
-    args = _build_parser().parse_args()
+    parser = _build_parser()
+    args = parser.parse_args()
     prune = args.prune or args.reconcile or _env_flag(_PRUNE_ENV)
-    # --out is a one-off copy: it must not become a git repo, or be pushed to the mirror.
-    commit = not args.no_commit and args.out is None
+    commit = Commit.ALWAYS if args.commit else Commit.IF_FAILED
+    # --out is a one-off copy: it must not become a git repo, or be pushed to the mirror. What
+    # --reconcile deletes is meant to be inspected first.
+    if args.no_commit or args.out is not None or args.reconcile:
+        if args.commit:
+            parser.error("--commit can't be used with --out or --reconcile, which never commit")
+        commit = Commit.NEVER
     raise SystemExit(run_backup(args.out, prune=prune, reconcile=args.reconcile, commit=commit))
 
 
