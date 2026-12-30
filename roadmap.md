@@ -76,3 +76,12 @@
   so `claude-backup` commits a failed run itself with `commit-backup.sh --partial`. Chosen over
   `ExecStopPost` and a wrapper script because the installed unit doesn't change: there's no
   `daemon-reload` to forget. Known limit: a killed process commits nothing until the next run.
+- [x] **A night whose backup wasn't saved doesn't look fine** — done 2026-12-30. The commit and
+  the mirror push are now part of the run, and a failure in either fails the night. This reopened
+  two earlier decisions on purpose. *Best-effort commits:* with pruning on, git is what makes a
+  deletion recoverable, so a commit that fails quietly every night can lose data for good. *The
+  unit doesn't change:* only something outside Python can report that Python never started, so
+  the unit now passes `--commit` and has an `ExecStopPost`, and this update does need a
+  `daemon-reload`. Chosen over `OnFailure=`, which needs a second unit linked by hand and systemd
+  251 to know what happened. Also new: a lock against two runs at once, and time limits for the
+  push and the night.

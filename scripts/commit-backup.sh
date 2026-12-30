@@ -1,15 +1,20 @@
 #!/usr/bin/env bash
-# Commit the latest backup snapshot to the backup's own git repo.
+# Commit the latest backup snapshot to the backup's own git repo, and push it to the mirror.
 #
-#   commit-backup.sh                  After a good run (systemd ExecStartPost, which only
-#                                     runs after exit 0). Commits even if nothing changed.
-#   commit-backup.sh --partial NOTE   After a run with failures (claude-backup itself calls
-#                                     it). Commits what was saved, with NOTE in the message,
-#                                     or nothing at all if nothing changed on disk.
+#   commit-backup.sh                  After a good run. Commits even if nothing changed.
+#   commit-backup.sh --partial NOTE   After a run with failures. Commits what was saved, with
+#                                     NOTE in the message, or nothing at all if nothing
+#                                     changed on disk.
 #
-# Best-effort: any git failure is logged but never fails the caller, so the
-# service result reflects the backup itself, not the commit step. Only being told to do
-# something wrong fails: bad arguments, or a backup folder that is this repo's checkout.
+# claude-backup calls it and turns the exit code into a failure of the night, so a snapshot
+# that wasn't made never looks fine (`_SNAPSHOT_FAILURES` in backup.py):
+#
+#   0      Fine. That includes a mirror whose disk isn't mounted, and nothing to commit.
+#   1, 2   Told to do something wrong: the backup folder is this repo's checkout, or bad
+#          arguments.
+#   3      The commit failed. The files are on disk, uncommitted.
+#   4      The push to the mirror was tried and failed. The commit is fine.
+#   5      Both failed.
 set -uo pipefail
 
 NOTE=""
@@ -36,14 +41,25 @@ fi
 # when present; skipped with a log line when the disk isn't mounted. Never created
 # here, so an unmounted mountpoint can't silently become a mirror on the local disk.
 MIRROR="${CLAUDE_BACKUP_MIRROR:-}"
+# A disk that stops answering must not keep tonight's run alive until tomorrow's.
+PUSH_TIMEOUT="${CLAUDE_BACKUP_PUSH_TIMEOUT:-30m}"
+
+COMMIT_FAILED=3
+PUSH_FAILED=4
+BOTH_FAILED=5
+
+# Only ever the backup's own repo. Left to find it, git would look in the parent folders if
+# this one is missing or damaged, and could commit and push the repo the backup is inside of.
+backup_git() {
+    git -C "$BACKUP_DIR" --git-dir=.git --work-tree=. "$@"
+}
 
 no_snapshot() {
     echo "commit: the run failed and nothing changed on disk; no snapshot made"
 }
 
 # Every step returns explicitly: without that, a failed `git add` would be followed by an
-# empty commit that looks like a good snapshot, and a failed `git init` would leave git
-# working on whatever repo the backup folder is inside of.
+# empty commit that looks like a good snapshot.
 commit_backup() {
     local message
     message="backup $(date +%Y-%m-%dT%H:%M:%S%z)"
@@ -51,31 +67,32 @@ commit_backup() {
         mkdir -p "$BACKUP_DIR" || return 1
         git -C "$BACKUP_DIR" init -q || return 1
     fi
-    git -C "$BACKUP_DIR" add -A || return 1
+    backup_git add -A || return 1
 
     if [ -z "$NOTE" ]; then
-        git -C "$BACKUP_DIR" commit --allow-empty -m "$message"
+        backup_git commit --allow-empty -m "$message"
         return
     fi
-    git -C "$BACKUP_DIR" diff --cached --quiet
+    backup_git diff --cached --quiet
     case $? in
-        0)
-            no_snapshot
-            # The mirror may still miss an earlier snapshot, if there is any.
-            git -C "$BACKUP_DIR" rev-parse --quiet --verify HEAD >/dev/null || exit 0
-            ;;
-        1) git -C "$BACKUP_DIR" commit -m "$message (partial: $NOTE)" ;;
+        0) no_snapshot ;;
+        1) backup_git commit -m "$message (partial: $NOTE)" ;;
         *) return 1 ;;
     esac
 }
 
+# Runs even if tonight has no commit: the mirror may still miss an earlier one.
 push_mirror() {
     [ -n "$MIRROR" ] || return 0
     if [ ! -f "$MIRROR/HEAD" ]; then
         echo "mirror: $MIRROR not reachable (disk not mounted?); skipping, next run catches up" >&2
         return 0
     fi
-    git -C "$BACKUP_DIR" push --quiet "$MIRROR" HEAD:refs/heads/main &&
+    # No commit yet, so nothing to push. If that's because the commit failed, it was reported.
+    backup_git rev-parse --quiet --verify HEAD >/dev/null 2>&1 || return 0
+    # Not backup_git: `timeout` can only run a program, not a function.
+    timeout --kill-after=30s "$PUSH_TIMEOUT" \
+        git -C "$BACKUP_DIR" --git-dir=.git push --quiet "$MIRROR" HEAD:refs/heads/main &&
         echo "mirror: pushed to $MIRROR"
 }
 
@@ -83,9 +100,14 @@ if [ -n "$NOTE" ] && [ ! -d "$BACKUP_DIR" ]; then
     no_snapshot
     exit 0
 fi
+
+result=0
 if ! commit_backup; then
-    echo "warning: failed to commit the backup snapshot (see output above); the files are on disk, uncommitted" >&2
+    echo "error: failed to commit the backup snapshot (see output above); the files are on disk, uncommitted" >&2
+    result=$COMMIT_FAILED
 fi
 if ! push_mirror; then
-    echo "warning: failed to push backup to mirror $MIRROR; local backup is fine" >&2
+    echo "error: failed to push the backup to the mirror $MIRROR, or it took longer than $PUSH_TIMEOUT; the local history isn't affected" >&2
+    if [ "$result" -eq 0 ]; then result=$PUSH_FAILED; else result=$BOTH_FAILED; fi
 fi
+exit "$result"

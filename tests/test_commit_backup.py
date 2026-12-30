@@ -3,14 +3,17 @@
 import os
 import re
 import subprocess
+import time
 
 import pytest
 
-from .git_repo import SCRIPT, committed, fake_checkout, git, subjects
+from .git_repo import SCRIPT, block_commits, break_pushes, committed, fake_checkout, git, subjects
 
 GOOD = r"backup \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d{4}"
 NOTE = "2 failure(s)"
 PARTIAL = rf"{GOOD} \(partial: 2 failure\(s\)\)"
+COMMIT_FAILED, PUSH_FAILED, BOTH_FAILED = 3, 4, 5
+MODES = [pytest.param((), id="good"), pytest.param(("--partial", NOTE), id="partial")]
 
 
 @pytest.fixture
@@ -117,7 +120,7 @@ def test_a_failed_run_without_a_backup_folder_does_not_create_it(backup):
     assert "no snapshot" in done.stdout
 
 
-@pytest.mark.parametrize("args", [(), ("--partial", NOTE)])
+@pytest.mark.parametrize("args", MODES)
 def test_nothing_is_committed_if_git_add_fails(backup, args):
     """An empty commit here would look like a good snapshot of files it doesn't have."""
     _save(backup, "a.md")
@@ -127,7 +130,7 @@ def test_nothing_is_committed_if_git_add_fails(backup, args):
 
     done = _commit(backup, *args)
 
-    assert done.returncode == 0
+    assert done.returncode == COMMIT_FAILED
     _assert_subjects(backup, GOOD)
     assert "failed to commit" in done.stderr
     assert "succeeded" not in done.stderr
@@ -168,9 +171,77 @@ def test_a_failed_first_run_that_saved_nothing_has_nothing_to_push(backup, mirro
     assert done.stderr == ""
 
 
-# ------------------------------------------------- never the checkout that holds the script
+@pytest.mark.parametrize("args", MODES)
+def test_a_failed_commit_is_not_hidden_by_a_mirror_that_works(backup, mirror, args):
+    """The mirror may still miss an earlier snapshot, so it's pushed anyway."""
+    _save(backup, "a.md")
+    _commit(backup)
+    _save(backup, "b.md")
+    block_commits(backup)
 
-MODES = [pytest.param((), id="good"), pytest.param(("--partial", NOTE), id="partial")]
+    done = _commit(backup, *args, CLAUDE_BACKUP_MIRROR=str(mirror))
+
+    assert done.returncode == COMMIT_FAILED
+    assert committed(backup) == {"a.md"}
+    assert git(mirror, "rev-parse", "refs/heads/main") == git(backup, "rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize("args", MODES)
+def test_a_failed_push_fails_but_the_local_snapshot_is_made(backup, mirror, args):
+    _save(backup, "a.md")
+    break_pushes(mirror)
+
+    done = _commit(backup, *args, CLAUDE_BACKUP_MIRROR=str(mirror))
+
+    assert done.returncode == PUSH_FAILED
+    assert committed(backup) == {"a.md"}
+    assert "failed to push" in done.stderr
+
+
+def test_a_failed_commit_and_a_failed_push_are_both_reported(backup, mirror):
+    _save(backup, "a.md")
+    _commit(backup)
+    block_commits(backup)
+    break_pushes(mirror)
+
+    assert _commit(backup, CLAUDE_BACKUP_MIRROR=str(mirror)).returncode == BOTH_FAILED
+
+
+def test_a_push_that_hangs_is_cut_and_fails(backup, mirror):
+    _save(backup, "a.md")
+    break_pushes(mirror, "sleep 20")
+    started = time.monotonic()
+
+    done = _commit(backup, CLAUDE_BACKUP_MIRROR=str(mirror), CLAUDE_BACKUP_PUSH_TIMEOUT="1s")
+
+    assert done.returncode == PUSH_FAILED
+    assert time.monotonic() - started < 10
+
+
+@pytest.mark.parametrize("args", MODES)
+def test_an_unplugged_mirror_is_not_a_failure(backup, tmp_path, args):
+    _save(backup, "a.md")
+
+    done = _commit(backup, *args, CLAUDE_BACKUP_MIRROR=str(tmp_path / "unplugged/mirror.git"))
+
+    assert done.returncode == 0
+    assert "not mounted?" in done.stderr
+    assert len(subjects(backup)) == 1
+
+
+def test_a_failed_first_commit_leaves_nothing_to_push(backup, mirror):
+    """One failure, not two: there is no snapshot for the mirror to miss."""
+    _save(backup, "a.md")
+    git(backup, "init", "--quiet")
+    block_commits(backup)
+
+    done = _commit(backup, CLAUDE_BACKUP_MIRROR=str(mirror))
+
+    assert done.returncode == COMMIT_FAILED
+    assert git(mirror, "for-each-ref") == ""
+
+
+# ------------------------------------------------- never the checkout that holds the script
 
 
 def _commit_from(checkout, script, *args: str, backup_dir: str) -> subprocess.CompletedProcess[str]:
@@ -213,6 +284,29 @@ def test_a_blank_backup_folder_means_the_default_one(tmp_path, args, blank):
     assert done.returncode == 0
     assert committed(checkout / "claude-backup") == {"a.md"}
     assert subjects(checkout) == ["source"]
+
+
+@pytest.mark.parametrize("args", MODES)
+def test_a_damaged_backup_repo_never_falls_back_to_the_checkout_around_it(tmp_path, mirror, args):
+    """Git looks for a repo in the parent folders when the one it's in doesn't work."""
+    checkout = tmp_path / "checkout"
+    script = fake_checkout(checkout)
+    backup = checkout / "claude-backup"
+    _save(backup, "a.md")
+    (backup / ".git").mkdir()  # what a power cut can leave: a .git without a valid HEAD
+
+    done = subprocess.run(
+        [str(script), *args],
+        cwd=checkout,
+        env={**os.environ, "CLAUDE_BACKUP_MIRROR": str(mirror)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert done.returncode == COMMIT_FAILED
+    assert subjects(checkout) == ["source"]
+    assert git(mirror, "for-each-ref") == ""
 
 
 def test_the_default_backup_folder_is_ignored_by_this_repo():

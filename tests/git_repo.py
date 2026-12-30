@@ -37,3 +37,16 @@ def subjects(repo: Path) -> list[str]:
 def committed(repo: Path) -> set[str]:
     """Every file in the last snapshot."""
     return set(git(repo, "ls-tree", "-r", "--name-only", "HEAD").splitlines())
+
+
+def block_commits(repo: Path) -> None:
+    """What a power cut in the middle of a commit leaves: every later one fails."""
+    (repo / ".git" / "index.lock").touch()
+
+
+def break_pushes(mirror: Path, command: str = "exit 1") -> None:
+    """The mirror is there, but `command` runs on every push to it: by default it refuses."""
+    hook = mirror / "hooks" / "pre-receive"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text(f"#!/bin/sh\n{command}\n")
+    hook.chmod(0o755)

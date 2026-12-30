@@ -27,8 +27,8 @@ orchestration, config, and scheduling on top of it.
 - `ClaudeClient.memory.pull(out_dir, prune=...)` — mirrors the per-entry memory files.
 
 All three return what they could not save in `not_saved`, one entry per item with its kind,
-id and reason. That is the only source of this backup's failures, besides an error that stops
-a whole account.
+id and reason. The backup's other failures are an error that stops a whole account, or the run
+before it starts, and a snapshot that couldn't be made.
 
 ## Target layout
 
@@ -61,7 +61,7 @@ Memory: Claude.ai moved memory to per-entry files (the Memory panel's list) on
 entries keep the project uuid in their path. The `## Memory` section in each
 `project.md` comes from the old single-blob endpoint; for migrated projects it's labelled
 a frozen pre-migration snapshot. A memory file that fails to download, or whose path
-claude-client rejects as unsafe, counts as a failure (exit 1). `--reconcile` never
+claude-client rejects as unsafe, counts as a failure. `--reconcile` never
 touches `memory/`, since its own pull keeps a manifest and prunes it.
 
 Note: a project literally named "Conversations" would slugify to `{project-slug}` =
@@ -127,21 +127,32 @@ uv run claude-backup                # uses CLAUDE_BACKUP_DIR / ./claude-backup
 uv run claude-backup --help
 ```
 
-Exit code is non-zero if **anything** could not be saved: an account, a project, or a single
-chat, doc, image, project file or memory file. A silent backup is worse than none. A failed
-item or project never aborts the rest. An expired token, a full disk or not being able to list
-the projects, the standalone chats or the memory files stops that account, and the next one
-still runs. Failures are collected, logged at the end with their reason, and (best-effort, if
-`notify-send` is available) surfaced as a desktop notification, which shows the first 10. Each
-one looks like this:
+Exit code is non-zero if **anything** could not be saved: an account, a project, a single
+chat, doc, image, project file or memory file, or the snapshot of all of it (see "Git-versioned
+history"). A silent backup is worse than none. A failed item or project never aborts the rest. An
+expired token, a full disk or not being able to list the projects, the standalone chats or the
+memory files stops that account, and the next one still runs. Failures are collected, logged at the end with their reason, and shown in one desktop
+notification (`notify-send`), which has the first 10. They look like this:
 
 ```
 personal/my-project: conversation plans-1a2b3c4d.md [<uuid>]: http (500)
+mirror: the push failed or took too long, so the second copy is out of date
 ```
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Everything was saved |
+| 80 | Something failed, and the notification was shown |
+| Any other | Something failed, and `claude-backup` showed no notification: `notify-send` didn't work, or it didn't get that far |
+
+Only one run at a time can work on a backup folder. A second one stops before it writes anything,
+says so and fails. That includes the nightly run if a manual one is still going at 23:30: start
+the service again when the manual one ends. A crash or a power cut never leaves the folder locked.
 
 **What was saved is committed anyway**, as a partial snapshot (see "Git-versioned history").
 To look at the files before anything commits them, add `--no-commit`. A manual run without
-failures never commits, and neither does one with `--out` or `--reconcile`.
+failures doesn't commit unless you add `--commit`, like the nightly one does. A run with `--out`
+or `--reconcile` never commits.
 
 An item that failed keeps its previous local copy and is tried again on the next run, so one
 that fails permanently fails every nightly run until it succeeds or is gone from the web. A
@@ -176,7 +187,7 @@ Off by default. Two ways to enable it:
   conversation on disk that no manifest claims, including stale standalone conversations. It
   doesn't look inside the `files/` of a project that still exists. The account-level
   `conversations/` directory itself is reserved and never removed wholesale, even though
-  it never appears in the project manifest. Skipped entirely (with an error, exit code 1)
+  it never appears in the project manifest. Skipped entirely (with an error, and the run fails)
   for an account with any failure, even a single item, since the manifests it just wrote may
   not reflect the web. It also refuses to run if the manifest looks implausibly short (a sanity
   tripwire against sweeping on a partial/broken pull) — see `_reconcile_account` in
@@ -206,9 +217,8 @@ night. **Don't go back to an older client on that mirror:** it takes the new man
 corrupt, fetches everything again and writes the chats without the new content.
 
 **There's no dry-run for `--prune`** — claude-client deletes internally and offers no
-preview hook. Lean on git instead: run manually, inspect before the nightly
-`scripts/commit-backup.sh` would commit it (`--no-commit`, because a run with failures commits
-what it saved):
+preview hook. Lean on git instead: run manually, inspect before the nightly run commits it
+(`--no-commit`, because a run with failures commits what it saved):
 
 ```bash
 uv run claude-backup --prune --no-commit
@@ -238,30 +248,43 @@ machine was off, and `journalctl` gives you a searchable log for free.
 
 Unit files live in `systemd/` in this repo:
 
-- `claude-backup.service` — oneshot, loads `.env.backup`, runs `uv run claude-backup`, then
-  `scripts/commit-backup.sh` if it exited 0. After a failure `claude-backup` has already
-  called that script itself.
+- `claude-backup.service` — oneshot, loads `.env.backup` and runs `uv run claude-backup
+  --commit`. It's stopped after 6 hours, because a run that never ends would block every later
+  night. However it ends, `scripts/notify-unreported.sh` runs last (`ExecStopPost`) and notifies
+  what `claude-backup` couldn't: that it never started, that it was cut short, or that it failed
+  and its own notification didn't work. That text is the same for all three and only points to
+  the log. So if a night is killed after some items failed, for example during the push, you still
+  get one notification, but the list of what failed is only in the log. Three things can't notify
+  at all: a run while nobody is logged in to the desktop (the log and the failed service still
+  show it), a power cut (the next run commits what it left on disk), and a checkout folder that
+  is gone.
 - `claude-backup.timer` — fires daily at 23:30, `Persistent=true`.
 
 ## Git-versioned history
 
 The backup directory (`$CLAUDE_BACKUP_DIR`, default `./claude-backup`) is its own git
 repository, nested inside this repo but ignored by it (`.gitignore` → `/claude-backup/`).
-`scripts/commit-backup.sh` does `git add -A` and commits, and initializes the repository on
-first run if it doesn't exist yet. A blank `CLAUDE_BACKUP_DIR` counts as unset, and the script
-refuses to commit if the backup folder is this repo's own checkout. What the history says about
-each night:
+`scripts/commit-backup.sh`, which `claude-backup` calls at the end of a run, does `git add -A` and
+commits, and initializes the repository on first run if it doesn't exist yet. A blank
+`CLAUDE_BACKUP_DIR` counts as unset, and the script refuses to commit if the backup folder is this
+repo's own checkout. What the history says about each night:
 
 | Run | Commit |
 |---|---|
 | Good | `backup <date>`, also if nothing changed, so the history shows that it ran |
+| Everything was pulled, but the mirror push failed | `backup <date>`: this history is complete, only the second copy isn't |
 | Failed, but something changed on disk | `backup <date> (partial: N failure(s))` |
 | Failed, and nothing changed (expired token, no network) | None: the log says no snapshot was made |
 
-A night without a commit is therefore one that failed and changed nothing on disk, or that
-never got to the end. A partial snapshot also picks up whatever an earlier manual run left
-uncommitted. If the process is killed nothing is committed that night, and the next commit
-includes what it left.
+**If the commit fails, the night fails**, even if everything was pulled: with pruning on, the
+history is what makes a deletion recoverable. The files stay on disk and the next commit includes
+them. The reason is in the log. After a power cut it can be a leftover `.git/index.lock` in the
+backup folder: every commit fails until you delete that file, which is safe if no git is running
+there.
+
+A night without a commit is therefore one that failed (nothing changed on disk, the commit itself
+failed, or the run stopped before it) or one when the backup didn't run at all. A partial snapshot also picks up whatever an
+earlier run left uncommitted, and so does a good one.
 
 ```bash
 git -C "$CLAUDE_BACKUP_DIR" log --oneline        # daily snapshots
@@ -275,8 +298,10 @@ Set `CLAUDE_BACKUP_MIRROR` in `.env.backup` to a bare git repo on another disk (
 HDD), and `scripts/commit-backup.sh` pushes every snapshot there after committing, partial
 ones included. When the disk isn't mounted the push is skipped with a log line, never an
 error, and the next run pushes everything it missed, even if that run failed and changed
-nothing. The primary backup stays on the local disk, so the timer never depends on the drive
-being plugged in and there is only ever one history.
+nothing. A push that was tried and failed is an error, and fails the night. So does one that
+takes more than 30 minutes (`CLAUDE_BACKUP_PUSH_TIMEOUT` changes that, e.g. `2h`). The primary
+backup stays on the local disk, so the timer never depends on the drive being plugged in and
+there is only ever one history.
 
 The script never creates the mirror (so an unmounted mountpoint can't silently turn into a
 "mirror" on the local disk); create it once:
@@ -299,6 +324,10 @@ systemctl --user enable --now claude-backup.timer
 # so the timer fires even when logged out:
 loginctl enable-linger "$USER"
 ```
+
+The unit files are links into this checkout, but systemd keeps using the version it has loaded.
+After an update that changes one, or after going back to an older version, run
+`systemctl --user daemon-reload`.
 
 Check status:
 
