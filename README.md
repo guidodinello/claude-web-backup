@@ -12,17 +12,23 @@ orchestration, config, and scheduling on top of it.
 - `ClaudeClient.projects.pull_all(out_dir, prune=...)` — pulls every project across every
   chat-capable org on an account in one call. Per project it writes:
   `project.md` (name, description, instructions, memory, controls), `docs/` (one file per
-  knowledge doc), `conversations/` (one file per conversation). By default it
-  **overwrites but never deletes** — accumulate-only. Pass `--prune` (see below) to also
-  delete local files/directories removed on the web; the SDK does the deleting, tracked via
-  a `.claude-pull-manifest.json` sidecar it writes alongside each pulled directory. All the
-  multi-org scoping is handled inside the SDK; this project just calls it once per account
-  and maps the result into a report.
+  knowledge doc), `conversations/` (one file per conversation), `files/` (what was
+  uploaded to the project). By default it **overwrites but never deletes** —
+  accumulate-only. Pass `--prune` (see below) to also delete local files/directories removed
+  on the web; the SDK does the deleting, tracked via a `.claude-pull-manifest.json` sidecar
+  it writes alongside each pulled directory. All the multi-org scoping is handled inside the
+  SDK; this project just calls it once per account (twice if a project failed) and reads what
+  it returns.
 - `ClaudeClient.conversations.pull_standalone(out_dir, prune=...)` — pulls every
   conversation that doesn't belong to any project, account-wide across every chat-capable
   org, into one flat `conversations/` directory per account. Same incremental/prune
   semantics as project conversations, sharing one manifest across orgs (conversation uuids
   are unique account-wide).
+- `ClaudeClient.memory.pull(out_dir, prune=...)` — mirrors the per-entry memory files.
+
+All three return what they could not save in `not_saved`, one entry per item with its kind,
+id and reason. That is the only source of this backup's failures, besides an error that stops
+a whole account.
 
 ## Target layout
 
@@ -37,6 +43,10 @@ $CLAUDE_BACKUP_DIR/
       docs/                # knowledge files
       conversations/        # one .md per conversation in this project
         attachments/{conversation-uuid}/   # that conversation's images, same as above
+      files/                # files uploaded to the project; only if it has any
+        index.md            # every file's real name, with a link or a mark
+        {file-uuid}-report.pdf                    # the original
+        {file-uuid}-diagram.png.converted.webp    # a copy claude.ai converted
     memory/
       {org-uuid}/            # Claude.ai memory files, mirrored verbatim by their remote path
         profile.md, preferences.md, topics/, people/, areas/
@@ -64,6 +74,14 @@ Images are claude-client's compressed webp previews (no endpoint for the origina
 known). The per-conversation directory is keyed on the conversation uuid, so a renamed
 conversation keeps its images and links. Each conversation's saved image paths are recorded
 in its entry's `attachments` field in the conversations dir's `.claude-pull-manifest.json`.
+
+`files/` holds what was uploaded to a project, which claude.ai keeps apart from its knowledge
+docs. A PDF is the original; an image is a copy claude.ai converted, marked `.converted`,
+because its original isn't offered. Some files, like spreadsheets, have no download at all:
+they're only named in `index.md` as `[File not downloaded: …]`. That isn't a failure. The log
+mentions them every night, the exit code and the notification never do. A file is never
+rewritten, so git stores it once. `--reconcile` never looks inside `files/`; `--prune` does
+delete there what's gone from the web.
 
 `{account_slug}` comes from the `CLAUDE_BACKUP_TOKEN_<SLUG>` env var name (lowercased).
 `{project-slug}` is the sanitized project name (`claude_client.render.slugify`), kept stable
@@ -109,27 +127,39 @@ uv run claude-backup                # uses CLAUDE_BACKUP_DIR / ./claude-backup
 uv run claude-backup --help
 ```
 
-Exit code is non-zero if **any** account or project failed to back up — a silent backup
-is worse than none. Failures are logged and (best-effort, if `notify-send` is available)
-surfaced as a desktop notification. One failing project never aborts the rest of the run;
-failures are collected and reported at the end.
+Exit code is non-zero if **anything** could not be saved: an account, a project, or a single
+chat, doc, image, project file or memory file. A silent backup is worse than none. A failed
+item or project never aborts the rest. An expired token, a full disk or not being able to list
+the projects, the standalone chats or the memory files stops that account, and the next one
+still runs. Failures are collected, logged at the end with their reason, and (best-effort, if
+`notify-send` is available) surfaced as a desktop notification, which shows the first 10. Each
+one looks like this:
 
-A failed image download counts as a failure too (exit 1, notification, `--reconcile`
-skipped for that account), but never aborts anything else: the conversation is still
-written, with an `[Image not downloaded: …]` placeholder, and claude-client retries the
-image on the next run. Standalone conversations report the exact image; for project
-conversations `pull_all` exposes no per-file results, so the failure is read from
-claude-client's retry marker in the conversations manifest (an entry with `attachments`
-and a blanked `updated_at`) and reported per conversation. An image that fails permanently
-therefore fails every nightly run until it succeeds or its conversation is gone; without
-`--prune`, a conversation deleted on the web keeps its manifest entry, so its failed image
-keeps being reported until a `--prune` run drops it.
+```
+personal/my-project: conversation plans-1a2b3c4d.md [<uuid>]: http (500)
+```
+
+**What was saved is committed anyway**, as a partial snapshot (see "Git-versioned history").
+To look at the files before anything commits them, add `--no-commit`. A manual run without
+failures never commits, and neither does one with `--out` or `--reconcile`.
+
+An item that failed keeps its previous local copy and is tried again on the next run, so one
+that fails permanently fails every nightly run until it succeeds or is gone from the web. A
+failed image doesn't cost its conversation, which is written with an
+`[Image not downloaded: …]` placeholder.
+
+If a whole project failed, or its `project.md`, the account pull is repeated once, 10 seconds
+later, and the second result counts. A single failed chat or doc doesn't trigger that: it waits
+for the next run.
+
+Not failures: parts of a chat the client can't show, and project files without a download.
+Each has a mark on disk and a line in the log, and the run still exits 0.
 
 A transient network error (DNS not resolving, connection refused, timeout — e.g. the
 nightly timer firing right as the machine wakes up, before Wi-Fi has actually come up) is
 retried with exponential backoff (4 attempts, starting at 5s) before being counted as a
-failure. An expired/invalid session token is not retried — no amount of waiting fixes
-that.
+failure, when it would stop the whole account. One that only costs an item isn't retried until
+the next run. Neither is an expired/invalid session token: no amount of waiting fixes that.
 
 ## Pruning
 
@@ -142,14 +172,16 @@ Off by default. Two ways to enable it:
   `.claude-pull-manifest.json` manifests. A project whose own pull fails that run is never
   pruned, even with this on — its manifest entry is carried forward unchanged.
 - `--reconcile` — this repo's own one-time sweep, for cleaning up orphans that accumulated
-  *before* manifests existed (see the gotcha below). Deletes anything on disk that no
-  manifest claims, including stale standalone conversations — but the account-level
+  *before* manifests existed (see the gotcha below). Deletes any project folder, doc or
+  conversation on disk that no manifest claims, including stale standalone conversations. It
+  doesn't look inside the `files/` of a project that still exists. The account-level
   `conversations/` directory itself is reserved and never removed wholesale, even though
   it never appears in the project manifest. Skipped entirely (with an error, exit code 1)
-  if the run had any failures, since a failed pull means the manifest it just wrote may not
-  reflect the web. It also refuses to run if the manifest looks implausibly short (a sanity
+  for an account with any failure, even a single item, since the manifests it just wrote may
+  not reflect the web. It also refuses to run if the manifest looks implausibly short (a sanity
   tripwire against sweeping on a partial/broken pull) — see `_reconcile_account` in
-  `backup.py`.
+  `backup.py`. A `--reconcile` run never commits, even if it fails, so you can inspect what
+  it deleted first. The next nightly run commits it.
 
   Inside each conversations dir, `attachments/` is likewise never removed wholesale. Within
   it, the sweep removes a `{conversation-uuid}/` dir whose conversation is absent from that
@@ -166,19 +198,20 @@ That first run is harmless and necessary — after it, `--prune` prunes going fo
 orphans that predate the first manifest are cleaned up once via `--reconcile`, not by
 `--prune`.
 
-**Gotcha: the first run after the image-attachments client bump re-fetches everything.**
-Manifest entries written by the older claude-client have no `attachments` field, so the
-first backup after the bump re-fetches every conversation once (a burst of requests on a
-large account) and downloads all its images. Conversations without images re-render
-identically and report `unchanged`. Don't roll the `claude-client` lock back afterwards:
-an older client reads the new conversations manifests as corrupt and starts them fresh.
+**Gotcha: the first run after updating from a claude-client older than `be702f7` fetches every
+chat once and makes one large commit.** Older versions left content out of the chats (pasted
+texts, tool results) and didn't save `files/`. That run is slow, rewrites only the files that
+gain content, and adds the project files. A chat that fails in it is tried again the next
+night. **Don't go back to an older client on that mirror:** it takes the new manifests for
+corrupt, fetches everything again and writes the chats without the new content.
 
 **There's no dry-run for `--prune`** — claude-client deletes internally and offers no
 preview hook. Lean on git instead: run manually, inspect before the nightly
-`scripts/commit-backup.sh` would commit it:
+`scripts/commit-backup.sh` would commit it (`--no-commit`, because a run with failures commits
+what it saved):
 
 ```bash
-uv run claude-backup --prune
+uv run claude-backup --prune --no-commit
 git -C "$CLAUDE_BACKUP_DIR" status --short
 git -C "$CLAUDE_BACKUP_DIR" diff --stat
 # looks wrong? undo before anything commits it:
@@ -203,17 +236,29 @@ machine was off, and `journalctl` gives you a searchable log for free.
 Unit files live in `systemd/` in this repo:
 
 - `claude-backup.service` — oneshot, loads `.env.backup`, runs `uv run claude-backup`, then
-  `scripts/commit-backup.sh`.
+  `scripts/commit-backup.sh` if it exited 0. After a failure `claude-backup` has already
+  called that script itself.
 - `claude-backup.timer` — fires daily at 23:30, `Persistent=true`.
 
 ## Git-versioned history
 
 The backup directory (`$CLAUDE_BACKUP_DIR`, default `./claude-backup`) is its own git
-repository, nested inside this repo but ignored by it (`.gitignore` → `/backup/`). After
-every successful run, `scripts/commit-backup.sh` does `git add -A` and commits with
-`--allow-empty`, so there is one commit per run even on nights nothing changed — the
-history doubles as a record that the backup actually ran that day. The script
-initializes the repository on first run if it doesn't exist yet.
+repository, nested inside this repo but ignored by it (`.gitignore` → `/claude-backup/`).
+`scripts/commit-backup.sh` does `git add -A` and commits, and initializes the repository on
+first run if it doesn't exist yet. A blank `CLAUDE_BACKUP_DIR` counts as unset, and the script
+refuses to commit if the backup folder is this repo's own checkout. What the history says about
+each night:
+
+| Run | Commit |
+|---|---|
+| Good | `backup <date>`, also if nothing changed, so the history shows that it ran |
+| Failed, but something changed on disk | `backup <date> (partial: N failure(s))` |
+| Failed, and nothing changed (expired token, no network) | None: the log says no snapshot was made |
+
+A night without a commit is therefore one that failed and changed nothing on disk, or that
+never got to the end. A partial snapshot also picks up whatever an earlier manual run left
+uncommitted. If the process is killed nothing is committed that night, and the next commit
+includes what it left.
 
 ```bash
 git -C "$CLAUDE_BACKUP_DIR" log --oneline        # daily snapshots
@@ -224,10 +269,11 @@ git -C "$CLAUDE_BACKUP_DIR" fsck                 # sanity-check the repository
 ### Second copy on another disk (optional)
 
 Set `CLAUDE_BACKUP_MIRROR` in `.env.backup` to a bare git repo on another disk (e.g. a USB
-HDD), and `scripts/commit-backup.sh` pushes every snapshot there after committing. When
-the disk isn't mounted the push is skipped with a log line, never an error, and the next
-run pushes everything it missed. The primary backup stays on the local disk, so the timer
-never depends on the drive being plugged in and there is only ever one history.
+HDD), and `scripts/commit-backup.sh` pushes every snapshot there after committing, partial
+ones included. When the disk isn't mounted the push is skipped with a log line, never an
+error, and the next run pushes everything it missed, even if that run failed and changed
+nothing. The primary backup stays on the local disk, so the timer never depends on the drive
+being plugged in and there is only ever one history.
 
 The script never creates the mirror (so an unmounted mountpoint can't silently turn into a
 "mirror" on the local disk); create it once:

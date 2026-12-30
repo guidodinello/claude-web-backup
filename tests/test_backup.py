@@ -1,27 +1,41 @@
 """Unit tests for the backup pipeline.
 
-claude-client is mocked at its public API (`ClaudeClient.projects.pull_all`),
-so internal changes in the SDK (transport, HTTP, resource layout) can't break
-these tests. Multi-org fanout, output layout, and per-project failure isolation
-are claude-client's own test coverage, not duplicated here.
+claude-client is mocked at its public API (`ClaudeClient.projects.pull_all`), but what the
+mocks return are its real report types, so a renamed field fails here. Multi-org fanout,
+output layout, and per-project failure isolation are claude-client's own test coverage, not
+duplicated here. `test_nightly.py` runs the real client over a fake claude.ai.
 """
 
 import json
 import subprocess
+import sys
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
-from claude_client import AuthError, ProjectPullResult
+from claude_client import (
+    AccountPullResult,
+    AuthError,
+    FailureCause,
+    ItemKind,
+    NotSaved,
+    ProjectPullResult,
+    PullReport,
+    Unrendered,
+    UnrenderedPart,
+)
 from claude_client.render import slugify
 from curl_cffi.requests.exceptions import DNSError, RequestException
 
 from claude_web_backup.backup import (
     Account,
+    BackupReport,
     _env_flag,
     _notify,
     _reconcile_account,
     backup_account,
     load_accounts,
+    main,
     run_backup,
 )
 
@@ -81,255 +95,391 @@ def test_load_accounts_ignores_unrelated_env_vars(monkeypatch):
 
 # --------------------------------------------------------------------- backup_account
 #
-# backup_account is a thin wrapper over ClaudeClient.projects.pull_all, which returns
-# dict[project_name, ProjectPullResult] (truthy on success, .error holds the exception on
-# failure). These tests confirm the wrapper maps that dict into BackupReport correctly,
-# and that a per-project failure triggers one retry pass of the whole account pull before
-# being reported as final — the pull itself is claude-client's job.
+# backup_account turns the client's reports into one BackupReport: every item in a
+# `not_saved` list is one failure, and a failed project triggers one retry pass of the whole
+# account pull before being reported as final. The pull itself is claude-client's job.
+
+
+def _failed(
+    kind: ItemKind, id: str, name: str, cause: FailureCause = FailureCause.HTTP, detail: str = "500"
+) -> NotSaved:
+    return NotSaved(kind, id, name, cause, detail)
+
+
+def _project(
+    name: str,
+    *not_saved: NotSaved,
+    uuid: str | None = None,
+    folder: str | None = None,
+    error: Exception | None = None,
+    project_md_error: Exception | None = None,
+    docs: dict[str, str] | None = None,
+    unrendered: tuple[Unrendered, ...] = (),
+) -> ProjectPullResult:
+    """One project's result, filled the way pull_all does.
+
+    `error` is a pull that stopped halfway; `project_md_error` one that got through and only
+    missed its project.md.
+    """
+    uuid = uuid or f"uuid-{slugify(name)}"
+    result = ProjectPullResult(
+        ok=not (error or project_md_error),
+        error=error or project_md_error,
+        uuid=uuid,
+        name=name,
+        path=Path("/synthetic") / (folder or slugify(name)),
+    )
+    result.docs.update(docs or {})
+    if project_md_error:
+        item = NotSaved.from_error(ItemKind.PROJECT, uuid, "project.md", project_md_error)
+        result.project.fail(item)
+    if error:
+        result.project.fail(NotSaved.from_error(ItemKind.PROJECT, uuid, name, error))
+    sections = {ItemKind.DOC: result.docs, ItemKind.FILE: result.files}
+    for item in not_saved:
+        sections.get(item.kind, result.conversations).fail(item)
+    result.conversations.unrendered.extend(unrendered)
+    return result
+
+
+def _pulled(*projects: ProjectPullResult, deleted: tuple[str, ...] = ()) -> AccountPullResult:
+    result = AccountPullResult()
+    for project in projects:
+        result[project.name] = project
+        result.projects.append(project)
+    result.deleted.extend(deleted)
+    return result
+
+
+def _pull_report(statuses: dict[str, str] | None = None, *not_saved: NotSaved) -> PullReport:
+    report = PullReport()
+    report.update(statuses or {})
+    for item in not_saved:
+        report.fail(item)
+    return report
 
 
 def _mock_client(
-    results: dict[str, ProjectPullResult] | None = None,
-    *,
-    auth_error: bool = False,
-    standalone: dict[str, str] | None = None,
-    memory: dict[str, str] | None = None,
+    *passes: AccountPullResult | Exception,
+    standalone: PullReport | None = None,
+    memory: PullReport | None = None,
 ) -> MagicMock:
+    """`passes` is what each pull_all call does, in order; one more call than that fails."""
     client = MagicMock()
-    if auth_error:
-        client.projects.pull_all.side_effect = AuthError("Session token is invalid or expired.")
-    else:
-        client.projects.pull_all.return_value = results or {}
-    client.conversations.pull_standalone.return_value = standalone or {}
-    client.memory.pull.return_value = memory or {}
+    client.projects.pull_all.side_effect = passes or [_pulled()]
+    client.conversations.pull_standalone.return_value = standalone or PullReport()
+    client.memory.pull.return_value = memory or PullReport()
     return client
 
 
-@patch("claude_web_backup.backup.ClaudeClient")
-def test_backup_account_maps_successful_projects_to_report(mock_client_cls, tmp_path):
-    mock_client_cls.return_value = _mock_client(
-        {"Project A": ProjectPullResult(ok=True), "Project B": ProjectPullResult(ok=True)}
-    )
+@pytest.fixture
+def back_up(tmp_path):
+    """Runs backup_account over a mocked client, without waiting between attempts."""
 
-    report = backup_account(Account(slug="personal", token=TOKEN), tmp_path)
+    def run(client: MagicMock, *, prune: bool = False) -> BackupReport:
+        with (
+            patch("claude_web_backup.backup.ClaudeClient", return_value=client),
+            patch("claude_web_backup.backup.time.sleep"),
+        ):
+            return backup_account(Account(slug="personal", token=TOKEN), tmp_path, prune=prune)
+
+    return run
+
+
+BOOM = RequestException("boom")
+CHAT = _failed(ItemKind.CONVERSATION, "chat-1", "plans-chat-1.md")
+CHAT_FAILURE = "personal/a: conversation plans-chat-1.md [chat-1]: http (500)"
+DOC = _failed(ItemKind.DOC, "doc-1", "notes.md")
+DOC_FAILURE = "personal/a: doc notes.md [doc-1]: http (500)"
+
+
+def test_backup_account_maps_successful_projects_to_report(back_up, tmp_path):
+    client = _mock_client(_pulled(_project("Project A"), _project("Project B")))
+
+    report = back_up(client)
 
     assert report.ok
-    assert sorted(report.backed_up) == ["personal/Project A", "personal/Project B"]
+    assert report.backed_up == ["personal/project-a", "personal/project-b"]
     assert report.failures == []
-    mock_client_cls.assert_called_once_with(TOKEN)
-    mock_client_cls.return_value.projects.pull_all.assert_called_once_with(
-        tmp_path / "personal", prune=False
-    )
+    client.projects.pull_all.assert_called_once_with(tmp_path / "personal", prune=False)
 
 
-@patch("claude_web_backup.backup.time.sleep")
-@patch("claude_web_backup.backup.ClaudeClient")
-def test_backup_account_collects_failures_alongside_successes(
-    mock_client_cls, mock_sleep, tmp_path
-):
-    """A project still failing after the one retry attempt is reported, with its error."""
-    boom = RequestException("boom")
-    mock_client_cls.return_value = _mock_client(
-        {
-            "Project A": ProjectPullResult(ok=False, error=boom),
-            "Project B": ProjectPullResult(ok=True),
-        }
-    )
+def test_an_item_not_saved_is_one_failure_and_does_not_retry_the_account(back_up):
+    client = _mock_client(_pulled(_project("A", CHAT), _project("B")))
 
-    report = backup_account(Account(slug="personal", token=TOKEN), tmp_path)
+    report = back_up(client)
 
     assert not report.ok
-    assert report.failures == ["personal/Project A"]
-    assert report.backed_up == ["personal/Project B"]
-    # the one retry pass: initial pull_all + one retry pull_all
-    assert mock_client_cls.return_value.projects.pull_all.call_count == 2
-    mock_sleep.assert_called_once()
+    assert report.failures == [CHAT_FAILURE]
+    assert report.backed_up == ["personal/a", "personal/b"]
+    assert client.projects.pull_all.call_count == 1
 
 
-@patch("claude_web_backup.backup.time.sleep")
-@patch("claude_web_backup.backup.ClaudeClient")
-def test_backup_account_retries_and_recovers_a_failed_project(
-    mock_client_cls, mock_sleep, tmp_path
-):
-    """A project failing on the first pass but succeeding on the retry pass is reported
-    as backed up, not as a failure — the whole point of surfacing the exception is so this
-    layer can attempt a retry rather than treating the first pass as final."""
-    client = _mock_client()
-    client.projects.pull_all.side_effect = [
-        {
-            "Project A": ProjectPullResult(ok=False, error=RequestException("timed out")),
-            "Project B": ProjectPullResult(ok=True),
-        },
-        {"Project A": ProjectPullResult(ok=True), "Project B": ProjectPullResult(ok=True)},
-    ]
-    mock_client_cls.return_value = client
+def test_a_project_still_failing_after_the_retry_is_reported_once(back_up):
+    client = _mock_client(
+        _pulled(_project("A", error=BOOM), _project("B")),
+        _pulled(_project("A", error=BOOM), _project("B")),
+    )
 
-    report = backup_account(Account(slug="personal", token=TOKEN), tmp_path)
+    report = back_up(client)
 
-    assert report.ok
-    assert sorted(report.backed_up) == ["personal/Project A", "personal/Project B"]
-    assert report.failures == []
+    assert report.failures == ["personal/a: project A [uuid-a]: network (RequestException)"]
+    assert report.backed_up == ["personal/b"]
     assert client.projects.pull_all.call_count == 2
-    mock_sleep.assert_called_once()
 
 
-@patch("claude_web_backup.backup.ClaudeClient")
-def test_backup_account_records_auth_error_as_account_failure(mock_client_cls, tmp_path):
-    mock_client_cls.return_value = _mock_client(auth_error=True)
+def test_a_project_that_recovers_on_the_retry_is_not_a_failure(back_up):
+    client = _mock_client(
+        _pulled(_project("A", error=BOOM), _project("B", CHAT)),
+        _pulled(_project("A"), _project("B")),
+    )
 
-    report = backup_account(Account(slug="personal", token=TOKEN), tmp_path)
+    report = back_up(client)
 
-    assert not report.ok
-    assert report.backed_up == []
-    assert any("personal" in f for f in report.failures)
-
-
-@patch("claude_web_backup.backup.ClaudeClient")
-def test_backup_account_records_unexpected_error_as_account_failure(mock_client_cls, tmp_path):
-    client = _mock_client()
-    client.projects.pull_all.side_effect = OSError("disk full")
-    mock_client_cls.return_value = client
-
-    report = backup_account(Account(slug="personal", token=TOKEN), tmp_path)
-
-    assert not report.ok
-    assert report.backed_up == []
-    assert report.failures == ["personal: disk full"]
+    assert report.ok
+    assert report.backed_up == ["personal/a", "personal/b"]
 
 
-@patch("claude_web_backup.backup.time.sleep")
-@patch("claude_web_backup.backup.ClaudeClient")
-def test_backup_account_retries_transient_network_error_then_succeeds(
-    mock_client_cls, mock_sleep, tmp_path
-):
-    client = _mock_client()
-    client.projects.pull_all.side_effect = [
-        DNSError("Could not resolve host: claude.ai"),
-        DNSError("Could not resolve host: claude.ai"),
-        {"Project A": ProjectPullResult(ok=True)},
+def test_a_project_that_fails_only_on_the_retry_is_a_failure(back_up):
+    client = _mock_client(
+        _pulled(_project("A", error=BOOM), _project("B")),
+        _pulled(_project("A"), _project("B", error=BOOM)),
+    )
+
+    report = back_up(client)
+
+    assert report.failures == ["personal/b: project B [uuid-b]: network (RequestException)"]
+    assert report.backed_up == ["personal/a"]
+
+
+def test_an_item_that_fails_only_on_the_retry_is_a_failure(back_up):
+    client = _mock_client(
+        _pulled(_project("A"), _project("B", error=BOOM)),
+        _pulled(_project("A", CHAT), _project("B")),
+    )
+
+    assert back_up(client).failures == [CHAT_FAILURE]
+
+
+def test_a_failed_project_is_not_hidden_by_a_namesake(back_up):
+    """In the result's dict only the last one of the two shows."""
+    broken = _project("Same", uuid="u1", folder="same-u1", error=BOOM)
+    fine = _project("Same", uuid="u2", folder="same-u2")
+    client = _mock_client(_pulled(broken, fine), _pulled(broken, fine))
+
+    report = back_up(client)
+
+    assert client.projects.pull_all.call_count == 2
+    assert report.failures == ["personal/same-u1: project Same [u1]: network (RequestException)"]
+    assert report.backed_up == ["personal/same-u2"]
+
+
+def test_a_project_missing_from_the_retry_keeps_its_failure(back_up):
+    client = _mock_client(
+        _pulled(_project("A", CHAT), _project("B", error=BOOM)), _pulled(_project("B"))
+    )
+
+    assert back_up(client).failures == [CHAT_FAILURE]
+
+
+def test_a_retry_that_stops_halfway_keeps_what_the_first_pass_could_not_save(back_up):
+    """It never reached the chat, so its silence about it isn't good news."""
+    client = _mock_client(
+        _pulled(_project("A", CHAT, project_md_error=BOOM)),
+        _pulled(_project("A", error=BOOM)),
+    )
+
+    assert sorted(back_up(client).failures) == [
+        CHAT_FAILURE,
+        "personal/a: project A [uuid-a]: network (RequestException)",
+        "personal/a: project project.md [uuid-a]: network (RequestException)",
     ]
-    mock_client_cls.return_value = client
-
-    report = backup_account(Account(slug="personal", token=TOKEN), tmp_path)
-
-    assert report.ok
-    assert report.backed_up == ["personal/Project A"]
-    assert client.projects.pull_all.call_count == 3
-    assert mock_sleep.call_count == 2
 
 
-@patch("claude_web_backup.backup.time.sleep")
-@patch("claude_web_backup.backup.ClaudeClient")
-def test_backup_account_gives_up_after_max_retries(mock_client_cls, mock_sleep, tmp_path):
-    client = _mock_client()
-    client.projects.pull_all.side_effect = DNSError("Could not resolve host: claude.ai")
-    mock_client_cls.return_value = client
-
-    report = backup_account(Account(slug="personal", token=TOKEN), tmp_path)
-
-    assert not report.ok
-    assert client.projects.pull_all.call_count == 4
-    assert mock_sleep.call_count == 3
-
-
-@patch("claude_web_backup.backup.ClaudeClient")
-def test_backup_account_empty_results_is_ok(mock_client_cls, tmp_path):
-    mock_client_cls.return_value = _mock_client()
-
-    report = backup_account(Account(slug="personal", token=TOKEN), tmp_path)
-
-    assert report.ok
-    assert report.backed_up == []
-    assert report.failures == []
-
-
-# ---------------------------------------------------- backup_account: standalone conversations
-#
-# client.conversations.pull_standalone returns dict[filename, status] — a real, complete
-# record (unlike pull_all's discarded per-project detail) — so backup_account stores it
-# verbatim on the report rather than reducing it to a count.
-
-
-@patch("claude_web_backup.backup.ClaudeClient")
-def test_backup_account_pulls_standalone_conversations(mock_client_cls, tmp_path):
-    mock_client_cls.return_value = _mock_client(
-        {"Project A": ProjectPullResult(ok=True)}, standalone={"some-chat-abcd1234.md": "created"}
+def test_a_retry_that_stops_halfway_clears_what_it_did_save(back_up):
+    client = _mock_client(
+        _pulled(_project("A", DOC, error=BOOM)),
+        _pulled(_project("A", error=BOOM, docs={"notes.md": "created"})),
     )
 
-    report = backup_account(Account(slug="personal", token=TOKEN), tmp_path, prune=True)
+    assert back_up(client).failures == [
+        "personal/a: project A [uuid-a]: network (RequestException)"
+    ]
 
-    assert report.standalone == {"some-chat-abcd1234.md": "created"}
-    mock_client_cls.return_value.conversations.pull_standalone.assert_called_once_with(
-        tmp_path / "personal" / "conversations", prune=True
+
+def test_an_item_failing_in_both_passes_for_different_reasons_is_one_failure(back_up):
+    timeout = _failed(ItemKind.DOC, "doc-1", "notes.md", FailureCause.NETWORK, "Timeout")
+    client = _mock_client(
+        _pulled(_project("A", timeout, error=BOOM)), _pulled(_project("A", DOC, error=BOOM))
     )
 
+    failures = back_up(client).failures
 
-@patch("claude_web_backup.backup.ClaudeClient")
-def test_backup_account_skips_standalone_pull_when_projects_pull_raises(mock_client_cls, tmp_path):
-    """The two calls share one try/except deliberately: a total pull_all failure (not a
-    per-project one — those are isolated inside the SDK) means don't even attempt
-    standalone conversations this run, rather than half-completing the account."""
-    client = _mock_client()
-    client.projects.pull_all.side_effect = OSError("disk full")
-    mock_client_cls.return_value = client
+    assert len(failures) == 2
+    assert DOC_FAILURE in failures
 
-    report = backup_account(Account(slug="personal", token=TOKEN), tmp_path)
 
-    assert not report.ok
-    assert report.standalone == {}
+def test_a_retry_that_only_missed_project_md_replaces_the_first_pass(back_up):
+    client = _mock_client(
+        _pulled(_project("A", CHAT, error=BOOM)), _pulled(_project("A", project_md_error=BOOM))
+    )
+
+    assert back_up(client).failures == [
+        "personal/a: project project.md [uuid-a]: network (RequestException)"
+    ]
+
+
+def test_a_retry_that_raises_reports_the_first_pass_too(back_up):
+    client = _mock_client(
+        _pulled(_project("A", CHAT), _project("B", error=BOOM)), AuthError("token expired")
+    )
+
+    report = back_up(client)
+
+    assert report.failures == [
+        "personal: token expired",
+        CHAT_FAILURE,
+        "personal/b: project B [uuid-b]: network (RequestException)",
+    ]
     client.conversations.pull_standalone.assert_not_called()
 
 
-# ---------------------------------------------------------------- backup_account: memory
-#
-# client.memory.pull returns dict["{org_id}{path}", status] for Claude.ai's per-entry
-# memory files. The mirroring itself (manifest, version skip, path safety, prune) is
-# claude-client's job; here we check the call and how its statuses map to failures.
-
-
-@patch("claude_web_backup.backup.ClaudeClient")
-def test_backup_account_pulls_memory_into_account_memory_dir(mock_client_cls, tmp_path):
-    memory = {"org-1/profile.md": "created", "org-1/topics/car.md": "unchanged"}
-    mock_client_cls.return_value = _mock_client(
-        {"Project A": ProjectPullResult(ok=True)}, memory=memory
+def test_the_retry_pass_waits_for_the_network_like_the_first(back_up):
+    client = _mock_client(
+        _pulled(_project("A", error=BOOM)), DNSError("no such host"), _pulled(_project("A"))
     )
 
-    report = backup_account(Account(slug="personal", token=TOKEN), tmp_path, prune=True)
+    report = back_up(client)
 
     assert report.ok
-    assert report.memory == memory
-    mock_client_cls.return_value.memory.pull.assert_called_once_with(
-        tmp_path / "personal" / "memory", prune=True
+    assert client.projects.pull_all.call_count == 3
+    client.conversations.pull_standalone.assert_called_once()
+
+
+def test_the_retry_log_says_the_reason_and_never_the_message(back_up, caplog):
+    secret = RequestException("https://claude.ai/marker")
+    client = _mock_client(_pulled(_project("A", error=secret)), _pulled(_project("A")))
+
+    back_up(client)
+
+    assert "a (network (RequestException))" in caplog.text
+    assert "marker" not in caplog.text
+
+
+def test_unrendered_and_deleted_of_both_passes_are_kept_without_repeats(back_up):
+    """Only the pass that renders a chat or deletes a folder lists it; a project file is
+    listed by both."""
+    chat = Unrendered("chat-1", "plans-chat-1.md", UnrenderedPart.BLOCK, "widget", 1)
+    sheet = Unrendered("file-1", "numbers.xlsx", UnrenderedPart.PROJECT_FILE, "blob", 1)
+    client = _mock_client(
+        _pulled(
+            _project("A", unrendered=(chat, sheet)), _project("B", error=BOOM), deleted=("gone",)
+        ),
+        _pulled(_project("A", unrendered=(sheet,)), _project("B")),
     )
 
+    report = back_up(client, prune=True)
 
-@pytest.mark.parametrize("status", ["failed", "rejected"])
-@patch("claude_web_backup.backup.ClaudeClient")
-def test_backup_account_reports_failed_or_rejected_memory_files(mock_client_cls, status, tmp_path):
-    mock_client_cls.return_value = _mock_client(
-        {"Project A": ProjectPullResult(ok=True)},
-        memory={"org-1/profile.md": "updated", "org-1/people/x.md": status},
-    )
-
-    report = backup_account(Account(slug="personal", token=TOKEN), tmp_path)
-
-    assert not report.ok
-    assert report.failures == [f"personal/memory/org-1/people/x.md: {status}"]
-    assert report.backed_up == ["personal/Project A"]
+    assert report.ok
+    assert report.unrendered == [chat, sheet]
+    assert report.pruned == ["gone"]
 
 
-@patch("claude_web_backup.backup.ClaudeClient")
-def test_backup_account_memory_listing_error_fails_the_account(mock_client_cls, tmp_path):
-    """A melange/list error other than a 404 propagates out of memory.pull; it must fail
-    the account rather than pass silently with an empty memory record."""
-    client = _mock_client({"Project A": ProjectPullResult(ok=True)})
-    client.memory.pull.side_effect = OSError("disk full")
-    mock_client_cls.return_value = client
+def test_backup_account_records_auth_error_as_account_failure(back_up):
+    report = back_up(_mock_client(AuthError("Session token is invalid or expired.")))
 
-    report = backup_account(Account(slug="personal", token=TOKEN), tmp_path)
+    assert report.failures == ["personal: Session token is invalid or expired."]
+    assert report.backed_up == []
 
-    assert not report.ok
+
+def test_an_unexpected_error_fails_the_account_and_skips_the_rest(back_up):
+    client = _mock_client(OSError("disk full"))
+
+    report = back_up(client)
+
     assert report.failures == ["personal: disk full"]
+    assert report.backed_up == []
+    client.conversations.pull_standalone.assert_not_called()
+
+
+def test_backup_account_retries_transient_network_error_then_succeeds(back_up):
+    dns = DNSError("Could not resolve host: claude.ai")
+    client = _mock_client(dns, dns, _pulled(_project("A")))
+
+    report = back_up(client)
+
+    assert report.ok
+    assert report.backed_up == ["personal/a"]
+    assert client.projects.pull_all.call_count == 3
+
+
+def test_backup_account_gives_up_after_max_retries(back_up):
+    client = _mock_client(*[DNSError("Could not resolve host: claude.ai")] * 5)
+
+    report = back_up(client)
+
+    assert not report.ok
+    assert client.projects.pull_all.call_count == 4
+
+
+def test_backup_account_empty_results_is_ok(back_up):
+    report = back_up(_mock_client())
+
+    assert report.ok
+    assert report.backed_up == []
+
+
+# ------------------------------------------- backup_account: standalone conversations, memory
+
+
+def test_backup_account_pulls_standalone_conversations_and_memory(back_up, tmp_path):
+    client = _mock_client(_pulled(_project("A")))
+
+    back_up(client, prune=True)
+
+    account_dir = tmp_path / "personal"
+    client.conversations.pull_standalone.assert_called_once_with(
+        account_dir / "conversations", prune=True
+    )
+    client.memory.pull.assert_called_once_with(account_dir / "memory", prune=True)
+
+
+def test_only_saved_items_count_in_the_totals(back_up):
+    statuses = {"a": "created", "b": "updated", "c": "unchanged", "d": "deleted"}
+    client = _mock_client(
+        standalone=_pull_report({**statuses, "attachments/chat-1/shot.webp": "created"}, CHAT),
+        memory=_pull_report(statuses, _failed(ItemKind.MEMORY, "org-1/x.md", "org-1/x.md")),
+    )
+
+    report = back_up(client)
+
+    assert report.standalone_conversations == 3
+    assert report.memory_files == 3
+
+
+def test_failed_standalone_items_and_memory_files_are_one_failure_each(back_up):
+    picture = _failed(ItemKind.IMAGE, "img-1", "attachments/chat-1/img-1-shot")
+    unsafe = NotSaved(ItemKind.MEMORY, "org-1/../x.md", "org-1/../x.md", FailureCause.UNSAFE_PATH)
+    client = _mock_client(
+        standalone=_pull_report({"plans-chat-1.md": "created"}, picture),
+        memory=_pull_report({}, unsafe),
+    )
+
+    assert back_up(client).failures == [
+        "personal/conversations: image attachments/chat-1/img-1-shot [img-1]: http (500)",
+        "personal/memory: memory org-1/../x.md: unsafe path",
+    ]
+
+
+def test_an_error_in_a_later_call_does_not_hide_earlier_failures(back_up):
+    client = _mock_client(_pulled(_project("A", CHAT)), standalone=_pull_report({}, CHAT))
+    client.memory.pull.side_effect = OSError("disk full")
+
+    assert back_up(client).failures == [
+        "personal: disk full",
+        CHAT_FAILURE,
+        "personal/conversations: conversation plans-chat-1.md [chat-1]: http (500)",
+    ]
 
 
 def test_reconcile_never_removes_the_memory_dir(tmp_path):
@@ -370,7 +520,7 @@ def test_run_backup_returns_zero_when_all_succeed(
     mock_backup_account, mock_accounts, mock_notify, tmp_path
 ):
     mock_accounts.return_value = [Account(slug="personal", token=TOKEN)]
-    mock_backup_account.return_value = MagicMock(backed_up=["personal/A"], failures=[])
+    mock_backup_account.return_value = BackupReport(backed_up=["personal/A"])
 
     assert run_backup(tmp_path) == 0
     mock_notify.assert_not_called()
@@ -383,7 +533,9 @@ def test_run_backup_returns_one_when_any_failure(
     mock_backup_account, mock_accounts, mock_notify, tmp_path
 ):
     mock_accounts.return_value = [Account(slug="personal", token=TOKEN)]
-    mock_backup_account.return_value = MagicMock(backed_up=["personal/A"], failures=["personal/B"])
+    mock_backup_account.return_value = BackupReport(
+        backed_up=["personal/A"], failures=["personal/B"]
+    )
 
     assert run_backup(tmp_path) == 1
     mock_notify.assert_called_once()
@@ -394,6 +546,7 @@ def test_run_backup_returns_one_when_any_failure(
     [
         FileNotFoundError("notify-send"),
         subprocess.TimeoutExpired(["notify-send"], timeout=5),
+        ValueError("embedded null byte"),
     ],
 )
 @patch("claude_web_backup.backup.subprocess.run")
@@ -403,12 +556,49 @@ def test_notify_is_best_effort(mock_run, error):
     _notify("backup failed")  # must not raise
 
 
+@pytest.mark.parametrize(("count", "lines"), [(10, 11), (11, 12), (5000, 12)])
+@patch("claude_web_backup.backup._notify")
+@patch("claude_web_backup.backup.load_accounts")
+@patch("claude_web_backup.backup.backup_account")
+def test_a_long_list_of_failures_is_cut_in_the_notification_but_not_in_the_log(
+    mock_backup_account, mock_accounts, mock_notify, tmp_path, caplog, count, lines
+):
+    mock_accounts.return_value = [Account(slug="personal", token=TOKEN)]
+    mock_backup_account.return_value = BackupReport(failures=[f"item {i}." for i in range(count)])
+
+    run_backup(tmp_path)
+
+    message = mock_notify.call_args.args[0]
+    assert message.startswith(f"{count} failure(s):\nitem 0.\n")
+    assert len(message.splitlines()) == lines
+    assert ("more, see the log" in message) is (count > 10)
+    assert f"item {count - 1}." in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("args", "commit"), [([], True), (["--no-commit"], False), (["--out", "elsewhere"], False)]
+)
+@patch("claude_web_backup.backup.init_logging")
+@patch("claude_web_backup.backup.run_backup", return_value=1)
+def test_only_a_plain_run_may_commit_what_it_saved(
+    mock_run_backup, _mock_logging, monkeypatch, args, commit
+):
+    """--out is a one-off copy, which must not become a git repo."""
+    monkeypatch.setattr(sys, "argv", ["claude-backup", *args])
+
+    with pytest.raises(SystemExit) as exit_info:
+        main()
+
+    assert exit_info.value.code == 1
+    assert mock_run_backup.call_args.kwargs["commit"] is commit
+
+
 # ------------------------------------------------------------------------- prune
 
 
 @patch("claude_web_backup.backup.ClaudeClient")
 def test_backup_account_threads_prune_to_pull_all(mock_client_cls, tmp_path):
-    mock_client_cls.return_value = _mock_client({"Project A": ProjectPullResult(ok=True)})
+    mock_client_cls.return_value = _mock_client(_pulled(_project("Project A")))
 
     backup_account(Account(slug="personal", token=TOKEN), tmp_path, prune=True)
 
@@ -421,7 +611,7 @@ def test_backup_account_threads_prune_to_pull_all(mock_client_cls, tmp_path):
 @patch("claude_web_backup.backup.backup_account")
 def test_run_backup_threads_prune_to_backup_account(mock_backup_account, mock_accounts, tmp_path):
     mock_accounts.return_value = [Account(slug="personal", token=TOKEN)]
-    mock_backup_account.return_value = MagicMock(backed_up=["personal/A"], failures=[])
+    mock_backup_account.return_value = BackupReport(backed_up=["personal/A"])
 
     run_backup(tmp_path, prune=True)
 
@@ -461,9 +651,7 @@ def test_run_backup_skips_reconcile_when_account_has_failures(
     mock_backup_account, mock_accounts, mock_reconcile, tmp_path
 ):
     mock_accounts.return_value = [Account(slug="personal", token=TOKEN)]
-    mock_backup_account.return_value = MagicMock(
-        ok=False, backed_up=[], failures=["personal: boom"]
-    )
+    mock_backup_account.return_value = BackupReport(failures=["personal: boom"])
 
     assert run_backup(tmp_path, reconcile=True) == 1
     mock_reconcile.assert_not_called()
@@ -476,7 +664,7 @@ def test_run_backup_reconciles_when_account_succeeds(
     mock_backup_account, mock_accounts, mock_reconcile, tmp_path
 ):
     mock_accounts.return_value = [Account(slug="personal", token=TOKEN)]
-    mock_backup_account.return_value = MagicMock(ok=True, backed_up=["personal/A"], failures=[])
+    mock_backup_account.return_value = BackupReport(backed_up=["personal/A"])
     mock_reconcile.return_value = ["personal/stale.md"]
 
     assert run_backup(tmp_path, reconcile=True) == 0
@@ -777,83 +965,3 @@ def test_reconcile_sweeps_standalone_attachments(tmp_path):
 
     assert kept.exists()
     assert removed == [str(vanished.parent)]
-
-
-@patch("claude_web_backup.backup.ClaudeClient")
-def test_backup_account_counts_failed_standalone_image_as_failure(mock_client_cls, tmp_path):
-    mock_client_cls.return_value = _mock_client(
-        {"Project A": ProjectPullResult(ok=True)},
-        standalone={
-            "chat-aaaa1111.md": "updated",
-            "attachments/conv-a/file-1-shot.webp": "created",
-            "attachments/conv-a/file-2-broken": "failed",
-        },
-    )
-
-    report = backup_account(Account(slug="personal", token=TOKEN), tmp_path)
-
-    assert not report.ok
-    assert report.backed_up == ["personal/Project A"]
-    assert report.failures == [
-        "personal/conversations/attachments/conv-a/file-2-broken: image download failed"
-    ]
-    assert report.standalone_conversations == 1
-
-
-@patch("claude_web_backup.backup.ClaudeClient")
-def test_backup_account_counts_failed_project_image_as_failure(mock_client_cls, tmp_path):
-    """pull_all doesn't expose per-file results, so a project conversation's failed image
-    is read from claude-client's retry marker: an entry with `attachments` whose
-    `updated_at` was blanked. An old-shape entry (no `attachments`) is not a failure."""
-    account_dir = tmp_path / "personal"
-    _write_manifest(account_dir, ["my-project"])
-    _write_conversations_manifest(
-        account_dir / "my-project" / "conversations",
-        {
-            "conv-a": {"filename": "ok-aaaa1111.md", "updated_at": "t", "attachments": []},
-            "conv-b": {"filename": "broken-bbbb2222.md", "updated_at": "", "attachments": []},
-            "conv-c": {"filename": "legacy-cccc3333.md", "updated_at": ""},
-        },
-    )
-    mock_client_cls.return_value = _mock_client({"My Project": ProjectPullResult(ok=True)})
-
-    report = backup_account(Account(slug="personal", token=TOKEN), tmp_path)
-
-    assert not report.ok
-    assert report.backed_up == ["personal/My Project"]
-    assert report.failures == [
-        "personal/my-project/conversations/broken-bbbb2222.md: image download failed"
-    ]
-
-
-@patch("claude_web_backup.backup._notify")
-@patch("claude_web_backup.backup._reconcile_account")
-@patch("claude_web_backup.backup.load_accounts")
-@patch("claude_web_backup.backup.ClaudeClient")
-def test_run_backup_failed_image_exits_nonzero_notifies_and_skips_reconcile(
-    mock_client_cls, mock_accounts, mock_reconcile, mock_notify, tmp_path
-):
-    mock_accounts.return_value = [Account(slug="personal", token=TOKEN)]
-    mock_client_cls.return_value = _mock_client(
-        standalone={"attachments/conv-a/file-2-broken": "failed"}
-    )
-
-    assert run_backup(tmp_path, reconcile=True) == 1
-    mock_notify.assert_called_once()
-    mock_reconcile.assert_not_called()
-
-
-@patch("claude_web_backup.backup.ClaudeClient")
-def test_backup_account_tolerates_malformed_conversations_manifest(mock_client_cls, tmp_path):
-    """The failure scan runs on every backup, so an odd manifest must not raise."""
-    account_dir = tmp_path / "personal"
-    _write_manifest(account_dir, ["my-project"])
-    _write_conversations_manifest(
-        account_dir / "my-project" / "conversations",
-        {"conv-a": {"updated_at": "", "attachments": []}},  # no filename
-    )
-    mock_client_cls.return_value = _mock_client({"My Project": ProjectPullResult(ok=True)})
-
-    report = backup_account(Account(slug="personal", token=TOKEN), tmp_path)
-
-    assert report.ok
