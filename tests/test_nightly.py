@@ -828,7 +828,15 @@ def wrong_folder(request, server, tmp_path, monkeypatch) -> Path:
 
 @pytest.mark.parametrize(
     "wrong_folder",
-    ["other files", "a link", "another repo", "personal", "personal/project"],
+    [
+        "other files",
+        "a link",
+        "another repo",
+        "personal",
+        "personal/project",
+        "personal/conversations",
+        "personal/memory",
+    ],
     indirect=True,
 )
 @pytest.mark.parametrize("args", [("--commit",), ("--no-commit",), ()], ids=str)
@@ -841,6 +849,42 @@ def test_a_folder_that_is_not_a_backup_is_left_alone(
 
     assert server.requested == []
     assert _everything_in(wrong_folder) == before
+    assert notified() == [f"1 failure(s):\n{NOT_A_BACKUP}"]
+
+
+@pytest.fixture
+def unreadable():
+    """Makes a folder that can't be looked into, like a disk's lost+found."""
+    folders: list[Path] = []
+
+    def make(folder: Path) -> None:
+        folder.mkdir()
+        folder.chmod(0)
+        folders.append(folder)
+
+    yield make
+    for folder in folders:
+        folder.chmod(0o755)
+
+
+def test_a_backup_next_to_a_folder_that_cannot_be_read_is_still_one(
+    new_unit_night, out, unreadable
+):
+    new_unit_night()
+    unreadable(out / "lost+found")
+
+    assert new_unit_night() == 0
+
+
+def test_a_folder_that_cannot_be_read_is_not_taken_for_an_empty_one(
+    server, out, monkeypatch, notified, unreadable
+):
+    out.mkdir()
+    unreadable(out / "private")
+
+    assert _claude_backup(monkeypatch, "--commit") == FAILED_AND_NOTIFIED
+
+    assert server.requested == []
     assert notified() == [f"1 failure(s):\n{NOT_A_BACKUP}"]
 
 

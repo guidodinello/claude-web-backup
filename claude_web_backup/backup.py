@@ -532,23 +532,33 @@ def _is_backup_folder(out_dir: Path) -> bool:
     The commit takes everything in the folder, so a wrong CLAUDE_BACKUP_DIR would put all of it
     in a history, and maybe on the mirror. A `.git` proves nothing: it could be any repo.
     """
-    if any(
-        (folder / record).is_file()
-        for folder in out_dir.iterdir()
-        if folder.name not in _INNER_DIRS
-        for record in _CLIENT_RECORDS
-    ):
+    # An account's memory folder has a folder with a record for each organization, so it
+    # would pass for a backup.
+    resolved = out_dir.resolve()
+    if resolved.name == _MEMORY_DIR and _has_record(resolved.parent):
+        return False
+    if any(_has_record(path) for path in out_dir.iterdir() if path.name not in _INNER_DIRS):
         return True
     return all(_holds_nothing(path) for path in out_dir.iterdir() if path.name != ".git")
 
 
+def _has_record(folder: Path) -> bool:
+    try:
+        return any((folder / record).is_file() for record in _CLIENT_RECORDS)
+    except PermissionError:  # like the lost+found at the root of a disk
+        return False
+
+
 def _holds_nothing(path: Path) -> bool:
     """True for a leftover, or a folder with only folders and leftovers in it."""
-    if path.is_symlink():
+    try:
+        if path.is_symlink():
+            return False
+        if path.is_dir():
+            return all(map(_holds_nothing, path.iterdir()))
+        return _is_leftover(path)
+    except PermissionError:  # what can't be looked into isn't known to be empty
         return False
-    if path.is_dir():
-        return all(map(_holds_nothing, path.iterdir()))
-    return _is_leftover(path)
 
 
 def _is_leftover(path: Path) -> bool:
