@@ -96,6 +96,8 @@ recoverable.
 
 ## Installation
 
+Needs Python 3.14, which uv downloads if it's missing, and uv 0.9.0 or later.
+
 ```bash
 uv sync
 ```

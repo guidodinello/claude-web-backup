@@ -103,3 +103,6 @@
   machine's settings (not for the commit's author, nor for the mirror push). A wrong
   `CLAUDE_BACKUP_DIR` was committed whole, so a folder must now be new or have the client's
   records of an account. A killed run's half written files are deleted before they're committed.
+- [x] **Python 3.14 minimum** — done 2026-12-31, with the lock at `claude-client` `27ef477`, which
+  names the organizations it couldn't read and refuses a list entry that isn't an object.
+  Saved files don't change with the Python version.
