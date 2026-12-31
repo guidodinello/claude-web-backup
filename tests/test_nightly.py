@@ -19,7 +19,7 @@ from curl_cffi.requests.exceptions import DNSError, Timeout
 from claude_web_backup import backup
 from claude_web_backup.backup import Commit
 
-from .fake_claude import DEAD_TOKEN, HTML_PAGE, FakeClaude, image, status
+from .fake_claude import DEAD_TOKEN, HTML_PAGE, FakeClaude, FakeResponse, image, status
 from .git_repo import SCRIPT, block_commits, break_pushes, committed, fake_checkout, git, subjects
 
 SYSTEMD_UNIT = SCRIPT.parent.parent / "systemd" / "claude-backup.service"
@@ -679,6 +679,30 @@ def test_the_only_organization_without_capabilities_changes_nothing(
     assert committed(out) == before
     assert git(out, "status", "--porcelain") == ""
     assert "no organization with chats" in notified()[0]
+    assert "org-1" in notified()[0]
+
+
+def test_an_organization_listed_as_something_else_than_an_object_changes_nothing(
+    night, server, second_org, out, notified, monkeypatch
+):
+    monkeypatch.setenv("CLAUDE_BACKUP_PRUNE", "1")
+    night()
+    before = committed(out)
+    healthy = {"uuid": "org-1", "name": "org-1", "capabilities": ["chat"]}
+    server.faults["api/organizations"] = FakeResponse.of([healthy, ORG_2])
+    del server.conversations["alone-1"]  # deleted on the web, so a pull that went on would too
+    server.requested.clear()
+
+    assert night() == FAILED_AND_NOTIFIED
+
+    assert server.requested == ["https://claude.ai/api/organizations"]
+    assert committed(out) == before
+    assert git(out, "status", "--porcelain") == ""
+    [message] = notified()
+    assert message.splitlines() == [
+        "1 failure(s):",
+        "personal: claude.ai sent the organizations, but one isn't an object",
+    ]
 
 
 def test_an_organization_that_only_the_projects_remember_is_still_reported(

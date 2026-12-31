@@ -223,8 +223,9 @@ personal: organization <org-id>: listing gone (no chat)
 For the first one, wait a night. The second one comes back every night for as long as
 claude.ai answers that way. Many organizations never have chat, so one without it is only
 reported if `.claude-pull-orgs.json` or `memory/` shows it was backed up before. If no
-organization with chat is left, the run fails saying that the account has none, sometimes with
-an organization line next to it, and nothing of the account changes.
+organization with chat is left, the run fails saying that the account has none, naming the
+ones it couldn't read, sometimes with an organization line next to it, and nothing of the
+account changes.
 
 If an organization lost chat for good, this stops its report (only the `no chat` one). It
 takes that organization out of both `.claude-pull-orgs.json` files and removes its memory
