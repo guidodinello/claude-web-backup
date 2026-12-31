@@ -103,6 +103,7 @@
   machine's settings (not for the commit's author, nor for the mirror push). A wrong
   `CLAUDE_BACKUP_DIR` was committed whole, so a folder must now be new or have the client's
   records of an account. A killed run's half written files are deleted before they're committed.
-- [x] **Python 3.14 minimum** — done 2026-12-31, with the lock at `claude-client` `27ef477`, which
-  names the organizations it couldn't read and refuses a list entry that isn't an object.
-  Saved files don't change with the Python version.
+- [x] **Python 3.14 minimum** — done 2026-12-31, with the lock at `claude-client` `baa924c`, which
+  names the organizations it couldn't read, refuses a list entry that isn't an object and no longer
+  takes a disk error for a missing file. The bump itself rewrites nothing, but a file downloaded or
+  a chat fetched again with a Unicode 16 letter in its name can get another file name than on 3.13.

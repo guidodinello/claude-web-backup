@@ -565,11 +565,25 @@ def _is_backup_folder(out_dir: Path) -> bool:
     # An account's memory folder has a folder with a record for each organization, so it
     # would pass for a backup.
     resolved = out_dir.resolve()
-    if resolved.name == _MEMORY_DIR and _has_record(resolved.parent):
+    if resolved.name == _MEMORY_DIR and any(
+        _is_there(resolved.parent / record) for record in _CLIENT_RECORDS
+    ):
         return False
     if any(_has_record(path) for path in out_dir.iterdir() if path.name not in _INNER_DIRS):
         return True
     return all(_holds_nothing(path) for path in out_dir.iterdir() if path.name != ".git")
+
+
+def _is_there(path: Path) -> bool:
+    """True if there is an entry by that name. Raises if that can't be told.
+
+    For a check whose "no" lets the run write. `exists` and `is_file` answer "no" for any error.
+    """
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def _has_record(folder: Path) -> bool:

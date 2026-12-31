@@ -690,7 +690,6 @@ def test_an_organization_listed_as_something_else_than_an_object_changes_nothing
     before = committed(out)
     healthy = {"uuid": "org-1", "name": "org-1", "capabilities": ["chat"]}
     server.faults["api/organizations"] = FakeResponse.of([healthy, ORG_2])
-    del server.conversations["alone-1"]  # deleted on the web, so a pull that went on would too
     server.requested.clear()
 
     assert night() == FAILED_AND_NOTIFIED
@@ -703,6 +702,27 @@ def test_an_organization_listed_as_something_else_than_an_object_changes_nothing
         "1 failure(s):",
         "personal: claude.ai sent the organizations, but one isn't an object",
     ]
+
+
+def test_a_manifest_that_cannot_be_looked_at_fails_the_night_and_changes_nothing(
+    night, server, out, notified
+):
+    night()
+    manifest = out / "personal" / ".claude-pull-manifest.json"
+    manifest.unlink()
+    manifest.symlink_to("x" * 300)  # following it is a disk error, not "nothing there"
+    git(out, "add", "-A")
+    git(out, "commit", "--quiet", "-m", "arranged")
+    head = git(out, "rev-parse", "HEAD")
+    server.add_chat("new-1", "new")
+
+    assert night() == FAILED_AND_NOTIFIED
+
+    [message] = notified()
+    assert message.startswith("1 failure(s):\npersonal: ")
+    assert manifest.is_symlink()
+    assert git(out, "rev-parse", "HEAD") == head
+    assert git(out, "status", "--porcelain") == ""
 
 
 def test_an_organization_that_only_the_projects_remember_is_still_reported(
@@ -874,6 +894,25 @@ def test_a_folder_that_is_not_a_backup_is_left_alone(
 
     assert server.requested == []
     assert _everything_in(wrong_folder) == before
+    assert notified() == [f"1 failure(s):\n{NOT_A_BACKUP}"]
+
+
+def test_a_memory_folder_is_refused_if_the_account_records_cannot_be_followed(
+    new_unit_night, server, out, monkeypatch, notified
+):
+    new_unit_night()
+    memory = out / "personal" / "memory"
+    for name in (".claude-pull-manifest.json", ".claude-pull-orgs.json"):
+        (memory.parent / name).unlink()
+        (memory.parent / name).symlink_to("x" * 300)
+    monkeypatch.setenv("CLAUDE_BACKUP_DIR", str(memory))
+    server.requested.clear()
+    before = _everything_in(memory)
+
+    assert new_unit_night() == FAILED_AND_NOTIFIED
+
+    assert server.requested == []
+    assert _everything_in(memory) == before
     assert notified() == [f"1 failure(s):\n{NOT_A_BACKUP}"]
 
 
