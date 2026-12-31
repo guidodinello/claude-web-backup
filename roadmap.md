@@ -107,3 +107,7 @@
   names the organizations it couldn't read, refuses a list entry that isn't an object and no longer
   takes a disk error for a missing file. The bump itself rewrites nothing, but a file downloaded or
   a chat fetched again with a Unicode 16 letter in its name can get another file name than on 3.13.
+- [x] **Folders that can't be read or removed** — done 2026-12-31, with the lock at `claude-client`
+  `b06160b`. A folder that can't be listed is no longer taken for an empty one, and a prune never
+  deletes a live item's files. What it can't remove stays in the manifest and fails the night. This
+  repo only had to stop counting a deleted project whose folder stayed as backed up.
