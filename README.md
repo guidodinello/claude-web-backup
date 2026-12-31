@@ -280,7 +280,8 @@ chat's images, usually because of its permissions. What can be deleted of a proj
 The run fails with one line for it, ending in `folder not removed` or `images not removed`, every
 night until the folder can be removed: give yourself write access to it and the folders in it, or
 delete it by hand. A link in place of such a folder is never followed or deleted, so delete the
-link by hand.
+link by hand. A single gone file that can't be deleted costs more: it fails its whole project, or
+the account for a standalone chat or a memory file, and what the pull would do after it is skipped.
 
 **Gotcha: `--prune` can leave files behind.** It only deletes what the previous manifest lists
 and the web no longer has. For a gone project, or a gone chat's images, that's the whole folder.
