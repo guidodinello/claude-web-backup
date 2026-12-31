@@ -175,7 +175,11 @@ class BackupReport:
 
     @property
     def project_results(self) -> list[ProjectPullResult]:
-        """One per project: what the retry got, if there was one that returned."""
+        """One per project: what the retry got, if there was one that returned.
+
+        Also one for each deleted project whose folder a prune couldn't remove: it was not
+        backed up (`deleted_on_web`).
+        """
         return [self.retried.get(result.uuid, result) for result in self.projects.projects]
 
     @property
@@ -397,7 +401,8 @@ def _add_outcomes(account_slug: str, report: BackupReport) -> None:
     for result in results:
         label = f"{account_slug}/{_project_folder(result)}"
         report.failures += [f"{label}: {item}" for item in result.not_saved]
-        if result:
+        # A deleted project whose folder stayed is `ok`, but nothing of it was pulled.
+        if result and not result.deleted_on_web:
             report.backed_up.append(label)
             missing = len(result.not_saved)
             logger.info("Backed up %s%s", label, f", except {missing} item(s)" if missing else "")

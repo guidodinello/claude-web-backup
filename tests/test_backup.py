@@ -143,6 +143,28 @@ def _project(
     return result
 
 
+def _stayed(folder: str) -> ProjectPullResult:
+    """A deleted project whose folder a prune couldn't remove, as pull_all lists it: `ok`, with
+    the folder's name for its own and no organization."""
+    result = ProjectPullResult(
+        ok=True,
+        uuid=f"uuid-{folder}",
+        name=folder,
+        path=Path("/synthetic") / folder,
+        deleted_on_web=True,
+    )
+    result.project.fail(
+        _failed(
+            ItemKind.PROJECT,
+            result.uuid,
+            folder,
+            FailureCause.LOCAL_FILE,
+            "EACCES, folder not removed",
+        )
+    )
+    return result
+
+
 def _repulled(name: str, *not_saved: NotSaved, **kwargs) -> ProjectSyncResult:
     """The same project, as `pull` returns it on its own."""
     result = _project(name, *not_saved, **kwargs)
@@ -235,6 +257,18 @@ def test_an_item_not_saved_is_one_failure_and_does_not_retry_the_account(back_up
     assert report.failures == [CHAT_FAILURE]
     assert report.backed_up == ["personal/a", "personal/b"]
     assert client.projects.pull_all.call_count == 1
+
+
+def test_a_deleted_project_whose_folder_stayed_is_a_failure_and_not_backed_up(back_up):
+    client = _mock_client(_pulled(_project("A"), _stayed("gone")))
+
+    report = back_up(client, prune=True)
+
+    assert report.failures == [
+        "personal/gone: project gone [uuid-gone]: local file (EACCES, folder not removed)"
+    ]
+    assert report.backed_up == ["personal/a"]
+    client.scoped.assert_not_called()  # there's nothing to pull again
 
 
 def test_a_project_still_failing_after_the_retry_is_reported_once(back_up):

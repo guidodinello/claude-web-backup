@@ -1092,3 +1092,52 @@ def test_an_account_named_like_a_folder_inside_a_backup_is_refused(
         f"CLAUDE_BACKUP_TOKEN_{slug.upper()}, and the {slug} folder in the backup folder if "
         "there is one, to the same new name (the folder's in lowercase)."
     ]
+
+
+@pytest.fixture
+def read_only():
+    """Makes a folder that nothing can be deleted from, until the test is over."""
+    folders: list[Path] = []
+
+    def make(folder: Path) -> None:
+        folder.chmod(0o555)
+        folders.append(folder)
+
+    yield make
+    for folder in folders:
+        if folder.exists():
+            folder.chmod(0o755)
+
+
+def test_a_deleted_project_whose_folder_stays_is_reported_until_it_can_be_removed(
+    new_unit_night, server, out, notified, caplog, monkeypatch, read_only
+):
+    monkeypatch.setenv("CLAUDE_BACKUP_PRUNE", "1")
+    server.add_project("gone-p", "Gone")
+    server.add_doc("gone-p", "gone-doc", "old.md", content="old")
+    server.add_chat("gone-chat", "old", project="gone-p")
+    new_unit_night()
+    folder = out / "personal/gone"
+    del server.projects["gone-p"], server.conversations["gone-chat"]
+    read_only(folder / "docs")
+    server.requested.clear()
+    caplog.set_level(logging.INFO, logger="claude_web_backup.backup")
+
+    assert new_unit_night() == FAILED_AND_NOTIFIED
+
+    assert notified() == [
+        "1 failure(s):\npersonal/gone: project gone [gone-p]: "
+        "local file (EACCES, folder not removed)"
+    ]
+    assert "Backed up personal/project" in caplog.text
+    assert "Backed up personal/gone" not in caplog.text
+    assert not [url for url in server.requested if "gone-" in url]
+    _assert_history(out, _partial(1), GOOD)
+    assert "personal/gone/docs/old.md" in committed(out)
+
+    (folder / "docs").chmod(0o755)
+
+    assert new_unit_night() == 0
+
+    assert not folder.exists()
+    assert not [name for name in committed(out) if name.startswith("personal/gone/")]

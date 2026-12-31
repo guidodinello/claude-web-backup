@@ -131,7 +131,8 @@ uv run claude-backup --help
 
 Exit code is non-zero if **anything** could not be saved: an account, a project, a single
 chat, doc, image, project file or memory file, or the snapshot of all of it (see "Git-versioned
-history"). A silent backup is worse than none. A failed item or project never aborts the rest. An
+history"). With `--prune`, also if something couldn't be removed (see "Pruning"). A silent backup
+is worse than none. A failed item or project never aborts the rest. An
 expired token, a full disk or not being able to list the projects, the standalone chats or the
 memory files stops that account, and the next one still runs. Failures are collected, logged at the end with their reason, and shown in one desktop
 notification (`notify-send`), which has the first 10. They look like this:
@@ -159,7 +160,8 @@ never commits.
 An item that failed keeps its previous local copy and is tried again on the next run, so one
 that fails permanently fails every nightly run until it succeeds or is gone from the web. A
 failed image doesn't cost its conversation, which is written with an
-`[Image not downloaded: …]` placeholder.
+`[Image not downloaded: …]` placeholder. What `--prune` couldn't remove is different: part of it
+may be gone already.
 
 If a whole project failed, or its `project.md`, that project is pulled once more on its own,
 10 seconds later. Nothing else is asked for again. The second result counts, unless that pull
@@ -273,6 +275,13 @@ claude-client's prune only removes entries that were in a *previous* manifest; a
 no manifests yet (e.g. this repo's history before this feature) has nothing to diff against.
 That first run is harmless and necessary — after it, `--prune` prunes going forward.
 
+**What `--prune` can't remove is a failure.** That's the folder of a gone project, or of a gone
+chat's images, usually because of its permissions. What can be deleted of a project's folder is.
+The run fails with one line for it, ending in `folder not removed` or `images not removed`, every
+night until the folder can be removed: give yourself write access to it and the folders in it, or
+delete it by hand. A link in place of such a folder is never followed or deleted, so delete the
+link by hand.
+
 **Gotcha: `--prune` can leave files behind.** It only deletes what the previous manifest lists
 and the web no longer has. For a gone project, or a gone chat's images, that's the whole folder.
 A leftover anywhere else that no manifest knows stays until you delete it by hand. That happens
@@ -281,7 +290,7 @@ when:
 - the file was there before the first manifest;
 - a manifest is deleted, or is corrupt (claude-client renames it to `.corrupt` and starts over);
 - a doc or chat was renamed on the web, and a run without `--prune` pulled it;
-- `--prune` couldn't fully delete a gone project's folder;
+- a claude-client older than `b06160b` couldn't fully delete a gone project's folder;
 - the account has a skipped organization, even one that never had chat, and
   `.claude-pull-orgs.json` doesn't say which organization the item came from. That's so for
   anything deleted on the web before the first run that wrote that file. The log says
