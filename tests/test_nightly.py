@@ -19,7 +19,7 @@ from curl_cffi.requests.exceptions import DNSError, Timeout
 from claude_web_backup import backup
 from claude_web_backup.backup import Commit
 
-from .fake_claude import DEAD_TOKEN, HTML_PAGE, FakeClaude, image, status
+from .fake_claude import DEAD_TOKEN, HTML_PAGE, FakeClaude, FakeResponse, image, status
 from .git_repo import SCRIPT, block_commits, break_pushes, committed, fake_checkout, git, subjects
 
 SYSTEMD_UNIT = SCRIPT.parent.parent / "systemd" / "claude-backup.service"
@@ -679,6 +679,50 @@ def test_the_only_organization_without_capabilities_changes_nothing(
     assert committed(out) == before
     assert git(out, "status", "--porcelain") == ""
     assert "no organization with chats" in notified()[0]
+    assert "org-1" in notified()[0]
+
+
+def test_an_organization_listed_as_something_else_than_an_object_changes_nothing(
+    night, server, second_org, out, notified, monkeypatch
+):
+    monkeypatch.setenv("CLAUDE_BACKUP_PRUNE", "1")
+    night()
+    before = committed(out)
+    healthy = {"uuid": "org-1", "name": "org-1", "capabilities": ["chat"]}
+    server.faults["api/organizations"] = FakeResponse.of([healthy, ORG_2])
+    server.requested.clear()
+
+    assert night() == FAILED_AND_NOTIFIED
+
+    assert server.requested == ["https://claude.ai/api/organizations"]
+    assert committed(out) == before
+    assert git(out, "status", "--porcelain") == ""
+    [message] = notified()
+    assert message.splitlines() == [
+        "1 failure(s):",
+        "personal: claude.ai sent the organizations, but one isn't an object",
+    ]
+
+
+def test_a_manifest_that_cannot_be_looked_at_fails_the_night_and_changes_nothing(
+    night, server, out, notified
+):
+    night()
+    manifest = out / "personal" / ".claude-pull-manifest.json"
+    manifest.unlink()
+    manifest.symlink_to("x" * 300)  # following it is a disk error, not "nothing there"
+    git(out, "add", "-A")
+    git(out, "commit", "--quiet", "-m", "arranged")
+    head = git(out, "rev-parse", "HEAD")
+    server.add_chat("new-1", "new")
+
+    assert night() == FAILED_AND_NOTIFIED
+
+    [message] = notified()
+    assert message.startswith("1 failure(s):\npersonal: ")
+    assert manifest.is_symlink()
+    assert git(out, "rev-parse", "HEAD") == head
+    assert git(out, "status", "--porcelain") == ""
 
 
 def test_an_organization_that_only_the_projects_remember_is_still_reported(
@@ -850,6 +894,25 @@ def test_a_folder_that_is_not_a_backup_is_left_alone(
 
     assert server.requested == []
     assert _everything_in(wrong_folder) == before
+    assert notified() == [f"1 failure(s):\n{NOT_A_BACKUP}"]
+
+
+def test_a_memory_folder_is_refused_if_the_account_records_cannot_be_followed(
+    new_unit_night, server, out, monkeypatch, notified
+):
+    new_unit_night()
+    memory = out / "personal" / "memory"
+    for name in (".claude-pull-manifest.json", ".claude-pull-orgs.json"):
+        (memory.parent / name).unlink()
+        (memory.parent / name).symlink_to("x" * 300)
+    monkeypatch.setenv("CLAUDE_BACKUP_DIR", str(memory))
+    server.requested.clear()
+    before = _everything_in(memory)
+
+    assert new_unit_night() == FAILED_AND_NOTIFIED
+
+    assert server.requested == []
+    assert _everything_in(memory) == before
     assert notified() == [f"1 failure(s):\n{NOT_A_BACKUP}"]
 
 
